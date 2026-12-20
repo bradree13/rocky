@@ -1,398 +1,324 @@
-# Rocky Bridge — Technical Design & Architecture Document
+# Rocky Bridge v2 — Technical Design & Architecture Document
 
-**Product:** Rocky Bridge (`rocky` — Android App-to-MCP Builder, Shared Runtime & App Bridge Library)  
+**Product:** Rocky Bridge (`rocky` — Walkthrough-First Android App-to-MCP Builder & Shared Library)  
 **Repository:** `bradree13/rocky` (`/Users/brad/dev/skullcreak/rocky`)  
 **Team:** Gotabot  
 **Author:** Brain (CEO & Chief Strategist)  
-**Date:** December 19, 2026 *(Rev 3.0 — Unified Monorepo Library, Shared Identity/OTP Registry, Dec 19 Android 16 Tablet Lessons & MCP Schema/Transport Hygiene)*  
-**Status:** Approved — Engineering Blueprint  
-**Companion Document:** [Product Requirements Document (PRD)](PRD.md)
+**Date:** December 20, 2026 *(v2.0 — Clean-Slate Walkthrough-First Architecture)*  
+**Status:** Proposed — Engineering Blueprint  
+**Companion Document:** [Product Requirements Document (PRD)](PRD.md)  
+**Archived Prototype:** `archive/v1-cli-prototype` (tag `v1-prototype-archive`)
 
 ---
 
-## 1. Architectural Audit of Legacy Android MCP Repositories
+## 1. Architecture Philosophy (What Changed in v2)
 
-On December 19, 2026, four of the five standalone Android MCP repos were patched for an **800×1280 Android 16 tablet** (`wally` `0293afb`/`ae2fc12`, `mountain` `c1cd42b`, `flowers` `0d41798`, `stockton` `83b87d6`), adding **+847 LOC** (fleet total: **20,080 LOC**) while leaving `boucher` unmigrated.
+Rocky Bridge v2 replaces v1's upfront configuration wizard with a **Demonstration-Driven, Two-Tier Architecture**:
 
-### 1.1 Legacy Duplication & Consolidation Matrix
-
-| Concern | `boucher` (`dignity-health`) | `flowers` (`included-health`) | `mountain` (`form-health`) | `stockton` (`google-voice`) | `wally` (`amazon-pharmacy`) | Unified `rocky` Home |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **ADB / Device Wrapper** | 251 LOC (**stale**) | 289 LOC (`+dumpsys`) | 298 LOC (`+dumpsys`) | 281 LOC | 318 LOC (`+open_url`) | `rocky_core.device.AndroidDevice` |
-| **Taskbar / System Filter** | `systemui`-only (**BROKEN**) | `SYSTEM_PACKAGES` | `SYSTEM_PACKAGES` | pkg-equality | pkg-equality | `rocky_core.viewport.app_nodes()` |
-| **Viewport Bounds** | Hardcoded (**BROKEN**) | Dynamic helpers | Dynamic helpers | Anchor-aligned | WebView dynamic | `rocky_core.viewport.ViewportMetrics` |
-| **OTP & 12h/24h Time** | `gmail_otp.py` (173) | *(none)* | `gmail_otp.py` (174) | 24h Compose times | `google_voice_otp.py` (309) | `rocky_core.otp.*` + `time_utils` |
-| **Identity / Auth Config** | `DIGNITY_*` env | `INCLUDED_HEALTH_*` | `FORM_HEALTH_*` | `GOOGLE_VOICE_*` | `config.json` + GV args | `~/.config/rocky/config.yaml` |
-| **UI Dumper Script** | `dump_ui.py` (93) | `dump_ui.py` (95) | `dump_ui.py` (92) | `dump_ui.py` (103) | `dump_ui.py` (106) | `rocky inspect` |
-| **Total Legacy LOC** | **4,056** | **4,190** | **4,766** | **2,650** | **4,418** | **20,080 -> ~8,400 LOC (1 repo)** |
-
-### 1.2 Cumulative Field Fixes Baked Into `rocky-core` (Dec 2–19)
-
-1. **Android 16/17 Safe `dumpsys` Focus/Lock/Wake:** `dumpsys window` (`mCurrentFocus`/`mFocusedApp`) -> `dumpsys activity activities` (`topResumedActivity`) before `u2.app_current()`, `wm size`, `dumpsys power`, `dumpsys trust`, `pm path`. Never call `u2.d.info`.
-2. **Android 16 Tablet Persistent Launcher Taskbar Filter:** Exclude `com.android.systemui`, `com.android.launcher3`, `com.google.android.apps.nexuslauncher`, `com.sec.android.app.launcher`, and any `*launcher*` package.
-3. **Zero-Hardcoded-Pixel `ViewportMetrics`:** Derive `top_y`, `bottom_y`, `screen_width`, and proportional thresholds dynamically from live toolbar, bottom-tab, composer, and WebView bounds.
-4. **Deep-Link Tablet-Banner Bypass (`open_url`):** `am start -a android.intent.action.VIEW -d <url> <pkg>` jumps straight into target views (e.g., Amazon Pharmacy store mode) bypassing tablet-unsupported splash screens.
-5. **Unified 12-Hour & 24-Hour Clock Freshness:** Parse `2:05 PM`, `14:05`, `3m ago`, midnight rollovers, and calendar dates uniformly across OTP and chat flows.
-6. **Jetpack Compose Visual Ordering & Anchor Alignment:** Always sort visually by `(bounds[1], bounds[0])`; anchor headers horizontally against back/`Navigate up` buttons rather than trusting XML traversal order.
-7. **WebView Lazy Accessibility Wakeup & Verified Hybrid Typing:** `nudge_webview()` 30px wake swipe + `set_field_text()` checking `node.text != node.hint`, verifying `selector.get_text()`, and falling back to `adb shell input text`.
-8. **Detail Drilldown Identity Verification (`open_detail_verified`):** Verify the opened detail screen matches the tapped card before extracting fields, retrying up to 2 times on WebView scroll drift.
-9. **Progressive Disclosure Expansion & Explicit Container Prefix IDs:** Tap safe read-only reveal toggles (e.g., *"Show Weight History"*) before parsing; prefer `resource_id_prefix` row containers over geometric card heuristics while excluding nested action buttons (`modify-btn`).
-10. **In-Process / Re-Entrant Same-Device OTP Handoff:** Because `google-voice` and `amazon-pharmacy` live inside the same `rocky` monorepo, SMS OTP retrieval invokes `library/google-voice` directly under the active `DeviceLock` lease—eliminating brittle cross-repo subprocess paths.
+1. **Observe First, Ask Only What's Ambiguous:** Instead of asking the user to pick an auth archetype before starting, Rocky passively records the user's real sign-in on the tablet (`getevent` touch/input stream + UI hierarchy transition diffing) and synthesizes a concrete, replayable **`LoginRecipe`**.
+2. **Three-Bucket Capability Model (Mapped to Two Runtime Tiers):**
+   - **Tier 1A — Safe Read (`tier1_read`):** Pure read-only status/data extraction. Autonomous at runtime.
+   - **Tier 1B — Safe Reversible Staging (`tier1_stage`):** Non-committal actions that do not spend money or send external communications (e.g., **adding a product to a shopping cart**, saving a draft, applying search filters). Autonomous at runtime.
+   - **Tier 2 — External / Irreversible Commitment (`tier2_commit`):** Actions with real-world external or financial impact (e.g., **sending messages/SMS**, **completing checkout / placing an order**, **booking/canceling appointments**, **requesting refills**). Strictly gated server-side by either **Interactive User Intervention (`Prepare -> Approve -> Commit`)** or a **Bounded Pre-Approval Policy (`~/.config/rocky/policies.yaml`)**.
+3. **Retained Production Engineering Foundations:** Every battle-tested lesson from the 5 legacy Android servers (`boucher`, `flowers`, `mountain`, `stockton`, `wally`) and the Dec 19 Android 16 tablet migration stays baked into `rocky-core` from line one (zero hardcoded pixel bounds, Android 16 launcher taskbar filter, `ACTION_VIEW` deep links, 12h/24h timestamps, Compose visual sort, `nudge_webview()`, verified detail drilldowns, per-serial re-entrant `DeviceLock`, local deterministic PHI redaction, flat MCP schemas, `CallToolResult(is_error=True)`, and `stderr`-only stdio hygiene).
 
 ---
 
-## 2. Unified Monorepo Architecture (`bradree13/rocky`)
+## 2. End-to-End System Architecture
 
-### 2.1 Repository & Package Structure
+```mermaid
+flowchart TD
+    User["User (Interactive Tablet Walkthrough + CLI)"] --> CLI["rocky CLI (build / watch-login / explore / serve / repair)"]
+
+    subgraph Walkthrough["Walkthrough & Discovery Engine (rocky-builder)"]
+        S0["Stage 0: ADB Doctor (USB / Wi-Fi / macOS Local Network Check)"]
+        S1["Stage 1: Passive Sign-In Recorder (getevent + Hierarchy Diff -> LoginRecipe)"]
+        S2["Stage 2: Safe App Discovery Crawler (Read-Only Firewall + Disclosure Expansion)"]
+        RED["Local Deterministic PHI/PII Redactor"]
+        S3["Stage 3: Feature-by-Feature Two-Tier Approval (Tier 1 Safe vs Tier 2 Gated)"]
+        S3B["Optional Show-Me-Once Recorder (for Staging / Tier 2 Flows up to Commit)"]
+        S4["Stage 4: Two-Phase Codegen (Tier 1 First -> Tier 2 Gated Second) + Static AST Validator"]
+    end
+
+    subgraph Runtime["Shared Runtime & Library Monorepo (rocky)"]
+        CORE["rocky-core (AndroidDevice, DevicePool, DeviceLock, ViewportMetrics, OTP, LoginPlayer)"]
+        GATE["Server-Side Tier 2 Approval & Pre-Approval Engine (Prepare -> Approve -> Commit)"]
+        LIB["rocky/library/ Catalog (spec.yaml + login_recipe.yaml + thin flows + redacted fixtures)"]
+        CFG["Local-Only ~/.config/rocky/ (config.yaml, policies.yaml, secrets.enc)"]
+    end
+
+    LLM["Cloud LLM API (Redacted Payloads Only — No Local AI on Mini PC)"]
+    TAB["Android Tablet / Phone (e.g. B-Tab 800x1280 Android 16)"]
+
+    CLI --> S0 --> S1 --> S2 --> S3 --> S3B --> S4
+    S1 --> RED
+    S2 --> RED
+    RED -->|"Redacted AppGraph & Screens"| LLM
+    S4 --> LIB
+    LIB --> CORE
+    LIB --> GATE
+    CORE --> CFG
+    GATE --> CFG
+    CORE --> TAB
+```
+
+---
+
+## 3. Deep Dive: Stage 1 — Passive Sign-In Walkthrough Recorder
+
+The heart of v2's UX improvement is replacing upfront auth quizzes with **live passive observation**.
+
+### 3.1 How Rocky Watches Without Interfering
+
+```mermaid
+sequenceDiagram
+    participant U as User on Tablet
+    participant T as Android Tablet (ADB)
+    participant EV as Touch/Key Event Listener (adb getevent)
+    participant POL as Hierarchy Observer (u2 dump)
+    participant REC as LoginRecipe Synthesizer
+    participant RED as Local PHI Redactor
+
+    REC->>U: "Sign into the app normally on your tablet. Press Enter when signed in."
+    REC->>POL: Capture initial Screen S0 (redacted)
+    par Passive Input Stream
+        U->>T: Taps button / focuses EditText / types / enters OTP
+        T-->>EV: Raw touch (x, y) & key events (mapped via input abs_max -> wm size)
+    and Hierarchy Transition Monitor (~1.5-2 Hz or on touch-up)
+        POL->>T: dump_hierarchy() + current_app()
+        POL-->>REC: Screen Sk changed!
+    end
+    REC->>REC: Correlate touch (x, y) -> exact smallest clickable UiNode on S(k-1)
+    REC->>REC: Detect focused EditText -> classify slot (email / password / otp / profile)
+    REC->>RED: Mask password="true" & redact all PHI immediately
+    U->>REC: Presses Enter ("I'm signed in!")
+    REC->>REC: Capture Authenticated Shell Fingerprint on final screen Sn
+    REC->>U: Ask ONLY 1-2 follow-up questions for observed slots (profile, vault pw, OTP source)
+    REC->>REC: Emit replayable login_recipe.yaml
+```
+
+### 3.2 Touch-to-Node & Input Slot Correlation Algorithm
+
+1. **Coordinate Calibration:** At recorder startup, Rocky reads `wm size` (`screen_w`, `screen_h`) and touchscreen `ABS_MT_POSITION_X` / `ABS_MT_POSITION_Y` min/max from `adb shell getevent -p` so every raw touch event `(raw_x, raw_y)` maps accurately to display pixels `(px, py)` regardless of tablet resolution or rotation!
+2. **Fallback Diffing (If `getevent` Is Unavailable/Restricted):** Even without `getevent`, Rocky diffs consecutive UI hierarchies (`S_{k-1}` vs `S_k`) every 600ms:
+   - Focused `EditText` change or text length change -> records an `input_field` step!
+   - Screen signature change or foreground package/activity change -> records a `screen_transition` step (and prompts user only if the tapped node was ambiguous).
+3. **Automatic Slot Classification (Zero User Guessing):**
+   - `node.password == True` or `"password"` in `resource_id`/`hint` -> **`slot: password`** (raw text **immediately discarded**, bound to `vault:<slug>/<identity>`).
+   - `EditText` matching `email`/`username`/`phone` OR user typed an email-shaped string -> **`slot: identity_email`** or **`slot: identity_username`** (auto-matched against `~/.config/rocky/config.yaml` identities!).
+   - `EditText` receiving a 4–8 digit numeric input (or 6 separate single-char OTP boxes, or `"verification code"` / `"security code"` / `"one-time"` visible on screen) -> **`slot: otp_code`** (triggers the single follow-up question: *"Did that code come from Gmail, Google Voice/SMS, tablet notification, TOTP, or manual?"*).
+   - Tapped button matching a known identity `display_name` (e.g., `"B Brad"`) -> **`slot: profile_picker`**!
+   - Foreground activity launched via URL/browser/Chrome Custom Tab -> records `external_auth_handoff` or optional `entry_intent_url`!
+4. **Compiled `login_recipe.yaml` (Executable by `rocky_core.login_player`):**
+
+```yaml
+schema_version: "2.0"
+package_name: "org.dignityhealth.healthelife.chw_ca.play"
+authenticated_shell:
+  any_of:
+    - {resource_id: "main_menu_tile"}
+    - {text: "Medications"}
+    - {text: "Appointments"}
+steps:
+  - step: 1
+    when_screen_has: [{resource_id: "login_button_id"}]
+    action: "tap"
+    selector_chain:
+      - {resource_id: "login_button_id"}
+      - {text: "Sign in to your account", clickable_only: true}
+  - step: 2
+    when_screen_has: [{resource_id: "txtEmailID"}]
+    action: "fill_and_submit"
+    fields:
+      - {slot: "identity.username", selector_chain: [{resource_id: "txtEmailID"}]}
+      - {slot: "secret.password", selector_chain: [{resource_id: "password"}]}
+    submit_selector_chain:
+      - {resource_id: "signIn"}
+  - step: 3
+    when_screen_has: [{text_regex: "verification\\s+code"}]
+    action: "otp_verify"
+    otp_kind: "email"
+    otp_sender_hint: "commonspirit.org"
+    input_selector_chain:
+      - {resource_id: "otpInput"}
+      - {class_name: "EditText"}
+    submit_selector_chain:
+      - {text: "Verify", clickable_only: true}
+    manual_fallback_tool: "submit_verification_code"
+```
+
+- **HITL Fallback Built In:** If `LoginPlayer` encounters an unexpected CAPTCHA, biometric gate, or unrecognized screen at runtime, it halts cleanly and returns `LoginResult(status="manual_action_required", recovery_hint=...)`—never attempting bypass!
+
+---
+
+## 4. Deep Dive: Stage 2 & Stage 3 — App Discovery & Two-Tier Feature Taxonomy
+
+### 4.1 Three Capability Buckets -> Two Runtime Safety Tiers
+
+| Runtime Tier | Bucket | Examples | Autonomous at Discovery? | Autonomous at Runtime? |
+| :--- | :--- | :--- | :---: | :---: |
+| **Tier 1 (Safe Autonomous)** | `tier1_read` — Reading Status & Data | Check order delivery status, list medications, read lab results, view appointments, read messages/voicemails, search products & compare prices, check vitals | **YES** (explored freely) | **YES** (no human prompt needed) |
+| **Tier 1 (Safe Autonomous)** | `tier1_stage` — Reversible Staging | **Add product to shopping cart**, save draft message, bookmark item, apply search/date filter, add to wishlist | **NO** (recorded as boundary during discovery; optional Show-Me-Once if user approves) | **YES** (reversible; does not spend money or send external comms) |
+| **Tier 2 (Human-Gated / Pre-Approved)** | `tier2_commit` — External / Irreversible Commitment | **Send message / SMS / email**, **complete checkout / place order**, **book / reschedule / cancel appointment**, **submit prescription refill**, **transfer Rx**, **pay bill**, **delete record** | **NEVER** (hard-blocked by Discovery Firewall) | **NO** — requires live **Human Intervention (`Prepare -> Approve -> Commit`)** OR an explicit server-side **Pre-Approval Policy** |
+
+### 4.2 Discovery Crawler & Capability Classifier
+
+1. **Read-Only Discovery Firewall:** Identical zero-false-allow deterministic denylist + form-context gate, upgraded to distinguish **Staging Boundaries** (`add to cart`, `add to bag`, `save draft`, `save for later`, `add to list`) from **Commitment Boundaries** (`checkout`, `place order`, `buy now`, `pay`, `send`, `reply`, `book`, `schedule`, `cancel`, `request refill`, `delete`, `sign out`)—blocking BOTH during autonomous discovery so exploration changes zero app state!
+2. **Local PHI Redactor:** Scrubs all personal/medical text into format-preserving placeholders locally before passing screen summaries to the Cloud LLM Capability Classifier (compatible with the dedicated mini PC with zero local AI!).
+3. **Feature-by-Feature Approval Loop:**
+   - Walks through **Tier 1** features first (grouped into *Read Status* and *Safe Staging*), asking `[Y/n]` (plus optional rename/custom defaults) for each.
+   - Then walks through **Tier 2** features (*Human-Gated / Pre-Approved*), asking for each:
+     - `[1] Implement — Require live user approval before final tap (Interactive HITL)`
+     - `[2] Implement — Allow under explicit pre-approval policy (configure rule now)`
+     - `[3] Skip`
+   - For any selected `tier1_stage` (like `add_to_cart`) or `tier2_commit` (like `send_message`, `complete_order`) whose screen flow lies behind a boundary that discovery didn't cross, Rocky launches a **10-second Show-Me-Once Walkthrough** recording the exact screens up to—and stopping strictly before—the final commit button!
+
+---
+
+## 5. Deep Dive: Server-Side Tier 2 Approval & Pre-Approval Engine
+
+Because MCP tool annotations (`destructiveHint`, `readOnlyHint`) are advisory only, **all Tier 2 safety enforcement lives server-side in `rocky_core.approval`**.
+
+### 5.1 Two-Step Interactive Intervention (`Prepare -> Approve -> Commit`)
+
+```mermaid
+sequenceDiagram
+    participant Agent as Gotabot Agent
+    participant MCP as Rocky Bridge MCP Server (Server-Side Gate)
+    participant Tab as Android Tablet
+    participant Human as User (Gotabot / Signal)
+
+    Agent->>MCP: complete_order(cart_summary="...", max_expected_total=45.00)
+    MCP->>MCP: Evaluate ~/.config/rocky/policies.yaml
+    alt Policy Matches Pre-Approval Rule (e.g. total <= $35)
+        MCP->>Tab: Navigate -> verify live total <= $35 -> tap "Place Order"
+        MCP-->>Agent: {status: "executed", pre_approved_by: "amazon_small_reorders"}
+    else Requires Human Intervention (Default)
+        MCP->>Tab: Navigate to Checkout screen (DO NOT tap "Place Order")
+        MCP->>Tab: Extract live items, total price ($62.40), shipping address
+        MCP->>MCP: Create signed ApprovalToken (TTL 5m, screen_digest=sha256)
+        MCP-->>Agent: {status: "awaiting_user_approval", approval_id: "apr_9f2a", preview: {...}}
+        Agent->>Human: "Amazon cart ready ($62.40, 2 items). Approve placing order?"
+        Human-->>Agent: "Yes, place it."
+        Agent->>MCP: approve_pending_action(approval_id="apr_9f2a")
+        MCP->>MCP: Verify token valid, unexpired, single-use
+        MCP->>Tab: Re-check live screen matches preview & total ($62.40)
+        MCP->>Tab: Tap "Place Order"
+        MCP-->>Agent: {status: "executed", confirmation: "Order #..."}
+    end
+```
+
+### 5.2 Local Pre-Approval Policy Schema (`~/.config/rocky/policies.yaml`)
+
+Stored locally outside git (never committed to `rocky/library/`):
+
+```yaml
+schema_version: "1.0"
+default_tier2_mode: "require_intervention"    # Fail-closed default!
+
+apps:
+  amazon-shopping:
+    complete_order:
+      mode: "pre_approved_with_limits"
+      max_order_total_usd: 35.00
+      max_executions_per_day: 1
+      require_intervention_if_exceeded: true
+
+  dignity-health:
+    send_message:
+      mode: "require_intervention"            # Always show recipient + body & wait for approval
+
+  google-voice:
+    send_message:
+      mode: "pre_approved_with_limits"
+      allowed_recipients:
+        - "+16784858013"                      # Example: pre-approved family contact
+      max_executions_per_day: 5
+```
+
+---
+
+## 6. Monorepo Structure, Shared Identity Config & Runtime Core
+
+### 6.1 Clean `rocky` Monorepo Layout (`bradree13/rocky`)
 
 ```text
 rocky/                                      # Single uv workspace monorepo (1 .venv)
-├── pyproject.toml                          # Workspace root + CLI entrypoints ("rocky")
+├── pyproject.toml
 ├── README.md
 ├── docs/
 │   ├── PRD.md
 │   └── TECHNICAL_DESIGN.md
 ├── packages/
-│   ├── rocky-core/                         # Pillar 1: Shared Android Runtime & MCP Hygiene SDK
+│   ├── rocky-core/                         # Shared runtime + Approval Engine + LoginPlayer
 │   │   └── src/rocky_core/
-│   │       ├── device.py                   # AndroidDevice (A16/17 dumpsys, wm size, open_url, nudge_webview)
+│   │       ├── adb_doctor.py               # Auto-diagnoses USB/Wi-Fi ADB & macOS Local Network locks
+│   │       ├── device.py                   # Android 16/17 dumpsys, wm size, open_url, nudge_webview, set_field_text
 │   │       ├── pool.py                     # Multi-tablet DevicePool & package-aware auto-routing
-│   │       ├── lock.py                     # Per-serial POSIX DeviceLock + re-entrant lease tokens
-│   │       ├── viewport.py                 # SYSTEM_PACKAGES taskbar filter, app_nodes(), ViewportMetrics, sort_visual()
-│   │       ├── time_utils.py               # Unified 12h/24h/relative/date parser & OTP freshness check
-│   │       ├── profiles.py                 # Loads ~/.config/rocky/config.yaml (identities, otp_channels, devices, apps)
-│   │       ├── secrets.py                  # Cross-platform secret resolver (Linux encrypted vault / macOS Keychain / env)
-│   │       ├── selectors.py                # Ranked SelectorChain + drift warning telemetry
-│   │       ├── navigation.py               # wait_for_screens, ensure_shell, deep-link fallback, disclosure toggles
-│   │       ├── pagination.py               # scroll_and_collect, page_fingerprint, open_detail_verified()
-│   │       ├── auth.py                     # Declarative AuthEngine + HITL pause handling
-│   │       ├── manifest_runner.py          # Manifest-first interpreter for pure-spec.yaml library bridges
-│   │       ├── otp/
-│   │       │   ├── base.py                 # OtpProvider protocol, OtpCode, regex extraction
-│   │       │   ├── gmail.py                # Unified Gmail OAuth OTP poller
-│   │       │   ├── google_voice.py         # Direct/in-process or stdio bridge into library/google-voice
-│   │       │   ├── notification.py         # ADB dumpsys notification --noredact reader (zero app-switch!)
-│   │       │   └── totp.py                 # RFC 6238 TOTP generator from secret vault
-│   │       ├── mcp_app.py                  # RockyMcpApp: FastMCP wrapper, flat schema guard, CallToolResult(isError),
-│   │       │                               # server-side confirm/auth gates, stderr-only logs, hard timeouts, HTTP security
-│   │       └── gateway.py                  # "rocky serve <app>" and consolidated "rocky serve --apps a,b,c"
-│   ├── rocky-patterns/                     # Pillar 2: Reusable UI & Vendor Archetype Modules
-│   │   └── src/rocky_patterns/
-│   │       ├── cerner_portal.py            # Tile-based portal + date filter (Dignity Health & other Cerner apps)
-│   │       ├── react_native_shell.py       # testID bottom tabs + prefix rows (Form Health & RN apps)
-│   │       ├── webview_catalog.py          # Lazy WebView card list + verified detail drilldown (Amazon Pharmacy)
-│   │       ├── compose_messaging.py        # Visually-sorted Compose inbox & thread reader (Google Voice, etc.)
-│   │       └── pdf_document_viewer.py      # Toolbar-bounded multi-page viewer (Included Health, etc.)
-│   └── rocky-builder/                      # Pillar 3: Interactive CLI & Gotabot Studio Pipeline
+│   │       ├── lock.py                     # Per-serial POSIX DeviceLock + re-entrant token handoff
+│   │       ├── viewport.py                 # Android 16 taskbar filter, app_nodes(), ViewportMetrics, sort_visual()
+│   │       ├── time_utils.py               # Unified 12h/24h timestamps & midnight rollover
+│   │       ├── profiles.py                 # ~/.config/rocky/config.yaml (identities, otp_channels, devices, apps)
+│   │       ├── secrets.py                  # Encrypted local vault (Linux mini PC) / macOS Keychain / env
+│   │       ├── selectors.py                # Ranked SelectorChain + drift warnings
+│   │       ├── navigation.py               # wait_for_screens, scroll_down/up, disclosure expansion
+│   │       ├── pagination.py               # scroll_and_collect, open_detail_verified()
+│   │       ├── otp/                        # Gmail, Google Voice (in-process), Android Notification, TOTP
+│   │       ├── login_player.py             # Executes compiled login_recipe.yaml + HITL pause on CAPTCHA
+│   │       ├── approval.py                 # Server-side Tier 2 Prepare->Approve->Commit + policies.yaml evaluator
+│   │       ├── mcp_app.py                  # MCP 2.x wrapper: flat schemas, is_error=True, stderr-only, timeouts
+│   │       ├── library_loader.py           # Discovers rocky/library/ + ~/.config/rocky/library/ overlay
+│   │       └── gateway.py                  # `rocky serve <app>` and multi-app gateway
+│   └── rocky-builder/                      # Walkthrough-first Studio CLI
 │       └── src/rocky_builder/
-│           ├── cli.py                      # rocky init | list | enable | new | inspect | explore | repair | serve
-│           ├── profiler.py                 # Stage 1: multi-tablet & UI stack profiler
-│           ├── auth_interview.py           # Stage 2: 2-keypress identity/OTP interview & live trace recorder
-│           ├── explorer/
-│           │   ├── crawler.py              # Bounded priority-BFS crawler + safe disclosure toggle expansion
-│           │   ├── firewall.py             # Two-layer Destructive-Action Firewall
+│           ├── cli.py                      # rocky init | doctor | build | watch-login | list | serve | repair
+│           ├── recorder/
+│           │   ├── touch_stream.py         # ADB getevent calibrator + touch-to-UiNode correlator
+│           │   ├── walkthrough.py          # Passive live sign-in & flow demonstration recorder
+│           │   └── recipe_compiler.py      # Converts observed transitions -> login_recipe.yaml / flow_recipe.yaml
+│           ├── discovery/
 │           │   ├── redactor.py             # Local deterministic PHI/PII format-preserving redactor
-│           │   └── graph.py                # Structural screen hashing & AppGraph builder
-│           ├── planner/
-│           │   ├── proposer.py             # Workflow-oriented feature proposer + rocky-patterns matcher
-│           │   ├── selector_ui.py          # Interactive checklist + Record-by-Demonstration mode
-│           │   └── spec.py                 # AppBridgeSpec Pydantic schema & spec.yaml compiler
+│           │   ├── firewall.py             # Discovery Firewall (Read vs Staging vs Commitment boundaries)
+│           │   ├── explorer.py             # Safe read-only app discovery crawler
+│           │   └── cataloger.py            # Plain-English Tier 1 & Tier 2 feature catalog generator
+│           ├── interview/
+│           │   └── feature_review.py       # Feature-by-feature Tier 1 & Tier 2 approval + policy prompt
 │           ├── codegen/
-│           │   ├── scaffold.py             # Deterministic Jinja2 bridge generator + index.yaml updater
-│           │   ├── synthesizer.py          # XML-grounded cloud LLM flow synthesizer (when plugin needed)
-│           │   ├── validator.py            # Static AST + schema + no-hardcoded-pixels + no-stdout validator
+│           │   ├── scaffold.py             # Two-phase codegen (Phase A: Tier 1 Safe, Phase B: Tier 2 Gated)
+│           │   ├── validator.py            # Static AST + selector grounding + no-hardcoded-pixels + flat schema
 │           │   └── templates/
-│           ├── verifier/
-│           │   ├── fixtures.py             # Multi-resolution + 12h/24h + taskbar-noise pytest generator
-│           │   ├── smoke.py                # Live read-only smoke runner
-│           │   └── repair.py               # Bounded 3-iteration self-repair loop
-│           └── registry.py                 # Atomic mcp_config.json + Gotabot registry writer
+│           └── verifier/
+│               ├── golden_tests.py         # Multi-resolution + taskbar-noise + 12h/24h + Tier 2 gate pytest
+│               ├── smoke.py                # Live read-only smoke verification
+│               └── repair.py               # Bounded 3-iteration self-repair
 ├── library/                                # Shared App Bridge Catalog (ZERO personal data in git!)
-│   ├── index.yaml                          # Auto-maintained machine & human catalog
-│   ├── amazon-pharmacy/
-│   │   ├── spec.yaml                       # Declarative manifest (auth, deep link, screens, tools)
-│   │   ├── flows/                          # Optional thin Python plugins (medications.py, orders.py)
-│   │   └── tests/fixtures/*.xml            # Redacted golden XML captures (tablet + phone)
-│   ├── dignity-health/
-│   ├── form-health/
-│   ├── google-voice/
-│   └── included-health/
-└── tests/                                  # Workspace-level core, firewall, redactor & schema tests
+│   ├── index.yaml
+│   └── <app-slug>/
+│       ├── spec.yaml
+│       ├── login_recipe.yaml
+│       ├── bridge.py
+│       ├── selectors.py
+│       ├── flows/
+│       │   ├── tier1_safe.py               # Phase A: Read status + safe staging (e.g. add_to_cart)
+│       │   └── tier2_gated.py              # Phase B: Human-gated / pre-approved commitments
+│       └── tests/fixtures/*.xml            # PHI-redacted golden XML captures
+└── tests/
 ```
 
-### 2.2 Local User Overlay (`~/.config/rocky/`)
+### 6.2 Local-Only Personal Config (`~/.config/rocky/`)
 
-Personal runtime config, secrets, and optional private/unshared app bridges live strictly outside git:
-
-```text
-~/.config/rocky/                            # Local-only (0700) — NEVER committed to git
-├── config.yaml                             # otp_channels, identities, devices, app bindings
-├── secrets.enc                             # Encrypted local secret vault (Linux mini PC)
-└── library/                                # Optional private app bridge overlay (same format as rocky/library/)
-    └── my-private-hoa-app/
-        └── spec.yaml
-```
-
-### 2.3 System Architecture (Dedicated Mini PC Multi-Tablet Topology)
-
-```mermaid
-flowchart TD
-    subgraph MiniPC["Dedicated Mini PC (Gotabot + Home Assistant — No Local AI)"]
-        GA["Gotabot Orchestrator & Agents"]
-        CFG["Local Config & Vault (~/.config/rocky/config.yaml + secrets.enc)"]
-        RB["rocky-builder (new / explore / repair / list)"]
-        RED["Local Deterministic PHI/PII Redactor"]
-
-        subgraph Monorepo["Single rocky uv Workspace (bradree13/rocky)"]
-            GW["rocky serve (Per-App or Multi-App Gateway)"]
-            LIB["library/ Catalog (spec.yaml + optional thin plugins)"]
-            PAT["rocky-patterns (Reusable UI & Vendor Modules)"]
-            CORE["rocky-core (DevicePool, DeviceLock, ViewportMetrics, OTP, MCP Hygiene)"]
-        end
-    end
-
-    LLM["Cloud LLM API (Gemini / Claude — Redacted Payloads Only)"]
-    T1["Android 16 Tablet #1 (USB/ADB)"]
-    T2["Android Tablet/Phone #2 (USB/ADB)"]
-
-    GA -->|"stdio (stderr-only) or secured Streamable HTTP"| GW
-    GW --> LIB
-    GW --> CFG
-    LIB --> PAT
-    LIB --> CORE
-    RB --> RED
-    RED -->|"Redacted XML & AppGraph"| LLM
-    RB --> CORE
-    RB -->|"Writes Bridge & Updates index.yaml"| LIB
-    CORE --> T1
-    CORE --> T2
-```
+Zero personal credentials, identities, or spending policies are ever committed to git:
+- `~/.config/rocky/config.yaml` — Shared `identities` (e.g., `brad`), `otp_channels` (`gmail_brad`, `sms_google_voice`, `sms_tablet_notif`, `totp`), `devices` (`b_tab: 192.168.1.251:5555`), and per-app bindings.
+- `~/.config/rocky/policies.yaml` — Server-side Tier 2 pre-approval rules (`default_tier2_mode: require_intervention`).
+- `~/.config/rocky/secrets.enc` — Encrypted local secret vault (`0600`, works identically on Linux mini PC and macOS).
 
 ---
 
-## 3. Shared Identity, Auth Code Channel & App Binding Design (`profiles.py`)
+## 7. Phased Engineering Plan (v2)
 
-Eliminates repeating emails, OAuth paths, profile names, and OTP plumbing across apps while keeping `rocky/library/` 100% free of personal data.
-
-### 3.1 `~/.config/rocky/config.yaml` Schema
-
-```yaml
-schema_version: "1.0"
-
-otp_channels:
-  gmail_brad:
-    type: "gmail_oauth"
-    email: "bradree13@gmail.com"
-    token_path: "~/.google-mcp/tokens/bradree13.json"
-
-  sms_google_voice:
-    type: "rocky_bridge_sms"              # Calls library/google-voice directly under active DeviceLock!
-    bridge: "google-voice"
-    supports_24h_clock: true
-
-  sms_tablet_notif:
-    type: "android_notification"          # Reads SMS/email OTP via dumpsys notification (zero app switch)
-
-  totp_vault:
-    type: "totp"
-
-identities:
-  brad:
-    display_name: "Brad"                  # Used for profile pickers (e.g., Amazon Pharmacy)
-    full_name: "Brad Ree"
-    username: "bradree13@gmail.com"
-    email: "bradree13@gmail.com"
-    phone: "+1XXXXXXXXXX"
-    default_email_otp: "gmail_brad"
-    default_sms_otp: "sms_google_voice"
-
-devices:
-  tablet_primary:
-    serial: "3731105H8087JV"
-    role: "default"
-
-apps:
-  dignity-health:
-    identity: "brad"                      # Inherits username, email, and gmail_brad OTP channel
-    password_ref: "vault:dignity-health/brad"
-    defaults:
-      doctor_name: "Joan Novacek"
-      doctor_office: "FNP - Family Medical Center - Arnold, CA"
-
-  form-health:
-    identity: "brad"                      # Passwordless: inherits email + gmail_brad automatically
-
-  amazon-pharmacy:
-    identity: "brad"                      # Inherits display_name ("Brad") + sms_google_voice automatically
-
-  included-health:
-    identity: "brad"
-    password_ref: "vault:included-health/brad"
-
-  google-voice:
-    identity: "brad"
-```
-
-### 3.2 Resolution Precedence
-
-At runtime, `RockyConfig.resolve_app(slug)` merges in deterministic order:
-1. App manifest defaults (`library/<slug>/spec.yaml`)
-2. Local user identity (`identities[app.identity]`) & OTP channel (`otp_channels[channel_id]`)
-3. Per-app overrides in `~/.config/rocky/config.yaml` (`apps.<slug>`)
-4. Environment variable overrides (`ROCKY_<APP>_*` / `ANDROID_SERIAL`)
-5. Secret dereferencing (`vault:...` -> Linux encrypted vault / `keychain:...` -> macOS Keychain / `env:...`), **never logged or serialized back to MCP responses**.
-
----
-
-## 4. `rocky-core` Runtime SDK & MCP Hygiene Layer
-
-### 4.1 Dynamic Viewport & Android 16 Taskbar Filter (`viewport.py`)
-
-```python
-SYSTEM_PACKAGES = frozenset({
-    "com.android.systemui",
-    "com.android.launcher3",
-    "com.google.android.apps.nexuslauncher",
-    "com.sec.android.app.launcher",
-})
-
-def is_system_node(node: UiNode) -> bool:
-    pkg = (node.package or "").strip()
-    return bool(pkg) and (pkg in SYSTEM_PACKAGES or "launcher" in pkg.lower())
-
-def app_nodes(nodes: Sequence[UiNode], package_name: str | None = None) -> list[UiNode]:
-    if package_name:
-        exact = [n for n in nodes if n.package == package_name]
-        if exact:
-            return exact
-    return [n for n in nodes if not is_system_node(n)]
-```
-
-`ViewportMetrics` computes `screen_width`, `screen_height`, `top_y`, and `bottom_y` live from the active toolbar, WebView, bottom tabs, or composer bar—exposing `min_card_width`, `x_ratio(frac)`, and `sort_visual(nodes)` so bridges never hardcode pixel bounds or depend on Compose XML ordering.
-
-### 4.2 Multi-Tablet `DevicePool` & Re-Entrant `DeviceLock`
-
-- **`DevicePool` (`pool.py`):** Maps an app's `package_name` to its configured `device` in `config.yaml`, or auto-discovers which USB/ADB-attached tablet has `pm path <package_name>` installed (60s cache).
-- **Per-Serial `DeviceLock` (`lock.py`):** POSIX file lock (`~/.gotabot/locks/adb-<serial>.lock`) + JSON lease sidecar (`lease_id`, `owner`, `pid`, `expires_at`).
-  - Supports **in-process re-entrancy** (when `amazon-pharmacy` calls `library/google-voice`'s SMS flow directly inside `rocky`) **and** **cross-process token re-entrancy** (`GOTABOT_ADB_LEASE_TOKEN=<lease_id>`) if invoked across separate stdio MCP processes.
-  - Guarantees `finally:` release on timeout/cancellation and reclaims stale dead-PID locks automatically.
-
-### 4.3 Manifest-First Execution + Optional Python Plugin (`manifest_runner.py`)
-
-Every directory in `library/<slug>/` requires **only `spec.yaml`** to be runnable:
-- **Tier 1 (Pure Manifest Bridge — 0 LOC Python):** Standard auth, tab navigation, progressive-disclosure toggle clicks, paginated list extraction, and key-value detail extraction are executed directly by `ManifestRunner` using `rocky-core` + `rocky-patterns`.
-- **Tier 2 (Hybrid Bridge — `spec.yaml` + Thin `flows/*.py`):** When an app has intricate custom parsing (e.g., Amazon Pharmacy WebView prescription details or Google Voice Compose chat bubbles), `spec.yaml` declares `handler: "flows.medications:get_active_medications"` while still delegating auth, locking, viewport metrics, and MCP registration to `rocky-core`.
-
-### 4.4 MCP Schema, Security & Transport Hygiene (`mcp_app.py`)
-
-Codifies every Gotabot Dec 17 MCP standard into the shared server base:
-
-1. **Simple Flat Tool Schemas:** Enforces primitive/flat argument signatures (`str`, `int`, `bool`, `Literal[...]`, optional flat dicts) — avoiding recursive `$ref` and complex nested `oneOf`/`anyOf` that trip MCP clients.
-2. **Domain Failures via `CallToolResult(isError=True)`:** Domain errors (`DEVICE_LOCKED`, `SESSION_EXPIRED`, `TABLET_UNSUPPORTED_BANNER`, `OTP_REQUIRED`, `CONFIRMATION_REQUIRED`, `SELECTOR_DRIFT`) return structured `CallToolResult(isError=True)` payloads containing `error_code`, `message`, and an explicit `recovery_hint` (never crashing the transport or returning opaque stack traces).
-3. **Server-Side Enforced Auth & Approval Gates:** Because MCP tool annotations (`readOnlyHint`, `destructiveHint`) are advisory, `RockyMcpApp` enforces **server-side** session authentication checks and **server-side `confirm: bool = False` dry-run guards** on every write tool before any mutating tap executes.
-4. **Workflow-Oriented + Paginated Payloads:** Tools expose cohesive user workflows (`get_active_medications`, `get_orders`, `list_messages`) with `limit` / `cursor` pagination rather than raw UI-tap primitives.
-5. **Transport Hygiene:**
-   - **Stdio:** Redirects all Python logging strictly to `sys.stderr` (or MCP protocol logging), guarding `sys.stdout` exclusively for JSON-RPC frames.
-   - **Hard Timeouts & Cancellation:** Every tool executes inside an enforced `asyncio.wait_for(..., timeout=tool_timeout)` with clean `DeviceLock` release on cancellation.
-   - **Streamable HTTP (Optional Mini PC LAN Mode):** Validates `Origin` headers against an explicit allowlist and enforces OAuth 2.1 bearer token verification before dispatching any tool call.
-
-### 4.5 Single-Bridge & Multi-App Gateway (`gateway.py`)
-
-```bash
-# Serve a single bridge (standard per-app MCP entry in mcp_config.json)
-uv --directory /Users/brad/dev/skullcreak/rocky run rocky serve amazon-pharmacy
-
-# Serve multiple bridges through one consolidated namespaced MCP server
-uv --directory /Users/brad/dev/skullcreak/rocky run rocky serve --apps dignity-health,form-health,amazon-pharmacy
-```
-
----
-
-## 5. `rocky-builder` 5-Stage Forging Pipeline
-
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant RB as rocky-builder CLI
-    participant CFG as ~/.config/rocky/config.yaml
-    participant L as DeviceLock
-    participant D as AndroidDevice
-    participant R as Local PHI Redactor
-    participant LLM as Cloud LLM
-    participant V as AST/Schema Validator & Verifier
-
-    U->>RB: Connect tablet, open app, run "rocky new"
-    RB->>L: Acquire exclusive build lease
-    RB->>D: Profile API, wm size, 12h/24h clock, taskbar, pkg, UI stack
-    RB->>RB: Check library/index.yaml (reuse if already implemented!)
-    RB->>CFG: Load configured identities & OTP channels
-    RB->>U: 2-keypress interview (identity, auth mode, optional deep link, OTP channel)
-    opt Signed Out or Tablet Banner
-        RB->>D: Run open_url() / guided login trace (HITL on CAPTCHA)
-    end
-    loop Safe Read-Only Crawl (max 25 screens)
-        RB->>D: dump_xml() -> app_nodes() taskbar filter -> ViewportMetrics
-        RB->>R: Local deterministic PHI/PII redaction
-        RB->>RB: Two-Layer Destructive-Action Firewall + Safe Disclosure Check
-        RB->>D: Tap SAFE nav node or safe read-only disclosure toggle
-    end
-    RB->>LLM: Send redacted AppGraph -> match rocky-patterns & propose workflow tools
-    RB->>U: Interactive checklist (READ defaults + WRITE opt-in)
-    RB->>RB: Compile library/<slug>/spec.yaml (+ optional thin flows/*.py)
-    RB->>V: Static AST & Schema Validator (IDs, no hardcoded pixels, flat schemas, no stdout)
-    RB->>V: Run golden pytest (800x1280 + 1200x1920 scaling, 12h/24h, taskbar noise)
-    opt Live Read-Only Smoke Test
-        RB->>V: Run READ tools live on tablet (max 3 repair iterations)
-    end
-    RB->>RB: Update library/index.yaml + bind app in ~/.config/rocky/config.yaml
-    RB->>U: Register "rocky serve <slug>" in mcp_config.json / Gotabot
-    RB->>L: Release build lease
-```
-
-### 5.1 Two-Layer Destructive-Action Firewall & Local PHI Redactor
-
-- **Layer 1 (Deterministic Fail-Closed):** Blocks mutating verbs (`send`, `submit`, `delete`, `cancel`, `pay`, `buy`, `order`, `refill`, `transfer`, `book`, `schedule`, `call`, `sign out`, `log out`, `turn off automatic refill`), stops at any `EditText` form boundary (recording fields without submitting), and catches external package exits.
-- **Layer 2 (Context-Aware Safe Disclosure Classifier):** Permits read-only reveal toggles (`Show Weight History`, `View all`, `Upcoming`/`Past`, `Last 30 Days`/`All Time`) while blocking ambiguous or mutating controls.
-- **Local PHI Redactor:** Scrubs `password="true"`, emails, phones, DOBs, SSNs, Rx numbers, patient/provider names, and clinical notes into **format-preserving synthetic placeholders** locally on the mini PC / Mac before any cloud LLM prompt or saving into `library/<slug>/tests/fixtures/*.xml`.
-
-### 5.2 Static AST, Form-Factor & MCP Schema Validator (`validator.py`)
-
-Hard pre-test gate that rejects generated bridges before `pytest` runs if ANY rule fails:
-1. **Selector Grounding:** Every `resource_id` / `resource_id_prefix` / `screen_id` exists in `spec.yaml` or captured XML fixtures.
-2. **Zero Hardcoded Pixels:** No raw numeric bounds `>= 150` compared directly to `bounds[0..3]` outside `ViewportMetrics`.
-3. **No `systemui`-Only Filters:** Rejects `!= "com.android.systemui"` in favor of `app_nodes()`.
-4. **Simple Flat MCP Schemas:** Inspects generated FastMCP tool JSON schemas and rejects recursive `$ref` or deeply nested `oneOf`/`anyOf`.
-5. **Server-Side Safety & Hygiene:** Rejects `device.d.info`, `print()`/`stdout` handlers, `list_with_detail` flows missing `open_detail_verified()`, and `WRITE` tools missing server-side `confirm` validation.
-
-### 5.3 Auto-Generated Multi-Condition Test Suite (`verifier/fixtures.py`)
-
-Every forged bridge automatically ships with offline `pytest` coverage testing:
-- Real redacted XML fixtures (`library/<slug>/tests/fixtures/*.xml`),
-- **Android 16 Launcher Taskbar Noise Injection** (appends `com.android.launcher3` nodes and asserts identical parsing),
-- **Cross-Resolution Bound Scaling** (scales fixture coordinates between 800×1280 tablet and 1200×1920 phone and asserts identical output),
-- **12h + 24h Clock Fuzzing** (validates both `2:05 PM` and `14:05` timestamps),
-- **MCP Tool Schema & `isError` Contract Checks**.
-
----
-
-## 6. Legacy Fleet Consolidation Plan (5 Repos -> `rocky/library/`)
-
-| Legacy Repo | Destination in `rocky` | Current LOC | Projected `library/` LOC | Phase | Key Upgrades Gained |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `boucher` (`dignity-health-app`) | `library/dignity-health/` | 4,056 | ~1,200 (uses `cerner_portal`) | **Phase 1** | **Immediate Android 16 tablet fix**, `DeviceLock`, shared `brad` + `gmail_brad` |
-| `wally` (`amazon-pharmacy`) | `library/amazon-pharmacy/` | 4,418 | ~950 (uses `webview_catalog`) | **Phase 1** | Shared `open_url`, `open_detail_verified`, in-process `google-voice` OTP |
-| `stockton` (`Google-Voice`) | `library/google-voice/` | 2,650 | ~800 (uses `compose_messaging`) | **Phase 1** | Re-entrant `DeviceLock`, shared 12h/24h `time_utils` |
-| `flowers` (`included-health-app`) | `library/included-health/` | 4,190 | ~1,100 (uses `pdf_document_viewer`) | **Phase 4** | Unified `ViewportMetrics`, taskbar filter, shared `brad` identity |
-| `mountain` (`form-health-app`) | `library/form-health/` | 4,766 | ~1,200 (uses `react_native_shell`) | **Phase 4** | Unified `ViewportMetrics`, disclosure helpers, shared `gmail_brad` |
-| **Total (+ Core & Patterns ~2,600 LOC)** | **Single `bradree13/rocky` repo** | **20,080 (5 repos)** | **~7,850 (1 repo)** | — | **-61% net LOC, 1 virtualenv, 1-place bugfixes** |
-
----
-
-## 7. Phased Implementation Plan
-
-| Phase | Target Window | Concrete Deliverables | Exit Gate |
-| :--- | :---: | :--- | :--- |
-| **Phase 1: `rocky-core`, Identity Registry & First 3 Library Bridges** | Week 1 | Scaffold `rocky` `uv` workspace; build `rocky-core` (`device`+`open_url`, `pool`, `lock`, `viewport`+taskbar, `time_utils` 12h/24h, `profiles`, `secrets`, `selectors`, `pagination`+`open_detail_verified`, `otp/*`, `mcp_app`, `gateway`) + `rocky init`/`list`/`serve`. Migrate `dignity-health` (`boucher`), `amazon-pharmacy` (`wally`), and `google-voice` (`stockton`) into `library/`. | Core `pytest` green; `dignity-health` works cleanly on 800×1280 Android 16 tablet; `amazon-pharmacy` -> `google-voice` OTP succeeds under `DeviceLock` using `~/.config/rocky/config.yaml`. |
-| **Phase 2: Explorer, Firewall, PHI Redactor & `rocky-patterns`** | Week 2 | Build `rocky-builder` Stages 1–3 (`profiler`, `auth_interview`, read-only `explorer` with Two-Layer Firewall & safe disclosure toggles, local PHI `redactor`, `app_graph.json`) and extract `rocky-patterns`. | 0% destructive taps on 100-screen adversarial suite; 0 PHI leaks; maps live apps cleanly on 800×1280 tablet. |
-| **Phase 3: Manifest-First Codegen, Static Validator & `rocky repair`** | Week 3 | Build Stages 4–5 (`proposer`, `manifest_runner`, `spec.yaml` compiler, XML-grounded synthesizer, AST + flat-schema + no-hardcoded-pixels + no-stdout validator, multi-resolution/12h-24h/taskbar-noise `pytest` generator, live smoke + 3-iter repair, `rocky repair`, atomic registration). | Net-new Android app forged into `library/` on Android 16 tablet in `< 20 min`, `< 850 LOC`, passing all automated & live read-only checks. |
-| **Phase 4: Complete Migration & Gotabot Studio UI** | Week 4 | Migrate `included-health` (`flowers`) & `form-health` (`mountain`) into `library/`; integrate Rocky Bridge library browser, onboarding wizard, and repair dashboard into Gotabot's Web UI on the dedicated mini PC. | 5/5 legacy bridges running from `rocky/library/`; legacy repos archived; self-service onboarding live in Gotabot. |
+| Phase | Scope | Key Deliverables & Exit Gate |
+| :--- | :--- | :--- |
+| **Phase 1: Core Runtime, ADB Doctor & Show-Me-Once Sign-In Recorder** | Build `rocky-core` (reusing the proven Android 16 tablet/viewport/lock/OTP/MCP foundations cleanly from the archive) + `adb_doctor.py` + **`recorder/` (`touch_stream.py`, `walkthrough.py`, `recipe_compiler.py`)** + `login_player.py` + `rocky init` / `rocky doctor` / `rocky watch-login`. | **Exit Gate:** You run `rocky watch-login` on B-Tab, sign into a real app normally on the tablet, answer 1–2 plain-English questions, and Rocky compiles & replays `login_recipe.yaml` cleanly (100% unit + mock-walkthrough tests green). |
+| **Phase 2: Autonomous Discovery & Feature-by-Feature Two-Tier Approval** | Build `discovery/` (`redactor.py`, 3-bucket `firewall.py` distinguishing Read vs. Staging vs. Commitment, `explorer.py`, `cataloger.py`) + `interview/feature_review.py` + optional Show-Me-Once flow recording for approved staging/Tier 2 flows. | **Exit Gate:** 0% staging/commitment taps during discovery on 100+ adversarial cases; 0 PHI leaks; feature-by-feature Tier 1 vs. Tier 2 review CLI cleanly produces approved feature plan + recorded flow recipes. |
+| **Phase 3: Build Phase A — Tier 1 Safe Codegen & Verification** | Build `codegen/` & `verifier/` for **Tier 1 Safe features** (read status + reversible staging like `add_to_cart`), Static AST Validator (zero hardcoded pixels, zero `systemui`-only, zero `stdout`, flat MCP schemas), golden `pytest` generator (taskbar noise + cross-resolution + 12h/24h), live smoke test & `rocky repair`. | **Exit Gate:** End-to-end `rocky build` creates a working, tested Tier 1 MCP bridge in `rocky/library/<app>/` (`< 850 LOC`) in `< 15 min` with passing tests. |
+| **Phase 4: Build Phase B — Tier 2 Approval/Pre-Approval Engine, Fleet Migration & Gotabot Integration** | Build server-side `rocky_core.approval` (`Prepare -> Approve -> Commit` + `policies.yaml` evaluator), Tier 2 codegen, migrate all 5 existing Android servers (`dignity-health`, `amazon-pharmacy`, `google-voice`, `included-health`, `form-health`) into `rocky/library/`, and add Gotabot Web UI integration on the dedicated mini PC. | **Exit Gate:** Tier 2 server-side gate blocks 100% of unapproved/over-limit calls; all 5 legacy apps unified in `rocky/library/`; Gotabot live approval flow verified. |

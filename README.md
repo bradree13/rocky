@@ -1,17 +1,15 @@
 # Rocky Bridge (`rocky`)
 
-**Rocky Bridge** is Gotabot's Android App-to-MCP Builder, Shared Runtime SDK, and Reusable App Bridge Library.
+**Rocky Bridge** turns any Android app on a connected phone or tablet into a hardened, reusable **Model Context Protocol (MCP)** server—using a **Show-Me-Once Walkthrough** instead of tedious configuration quizzes.
 
-Connect an Android phone or tablet over USB/ADB, open any Android application, answer a few questions about authentication and identity, let Rocky Bridge safely explore the app in read-only mode, select which workflow-oriented features you want exposed, and generate a form-factor-independent, tested MCP server inside the unified `rocky` monorepo.
+1. **Show Rocky how to sign in:** Open the app on your tablet and log in normally while Rocky watches each screen transition and compiles a replayable login recipe.
+2. **Watch Rocky discover the app:** Rocky safely walks through the authenticated app to map every capability it offers.
+3. **Approve features by safety tier:** Review each discovered feature one by one across **Tier 1 (Safe Autonomous: reading status, adding items to cart)** and **Tier 2 (Human-Gated / Pre-Approved: sending messages, completing orders)**.
+4. **Generate, test & serve from one library:** Rocky builds a compact, form-factor-independent MCP bridge inside `rocky/library/`, backed by shared identities, OTP channels, and a single hardened runtime.
 
-## Design Documents
+## Design Documents (v2 — Walkthrough-First Architecture)
 
 - [Product Requirements Document (PRD)](docs/PRD.md)
 - [Technical Design & Architecture](docs/TECHNICAL_DESIGN.md)
 
-## Planned Monorepo Layout
-
-- `packages/rocky-core/` — Shared Android runtime SDK (`AndroidDevice`, `DevicePool`, re-entrant `DeviceLock`, `ViewportMetrics`, Android 16 taskbar filter, unified OTP channels & identities, MCP hygiene base)
-- `packages/rocky-patterns/` — Reusable UI & vendor pattern modules (Cerner/WebView portals, React Native tabs/chats, Material inboxes, order feeds)
-- `packages/rocky-builder/` — Interactive CLI & Gotabot Studio pipeline (`rocky new`, `rocky explore`, `rocky repair`, `rocky list`, `rocky serve`)
-- `library/` — Shared catalog of Android app bridges (`dignity-health`, `included-health`, `form-health`, `google-voice`, `amazon-pharmacy`, and future generated apps — zero personal data in git)
+> **Archive Notice:** The earlier v1 CLI-interview prototype is preserved intact on branch `archive/v1-cli-prototype` and tag `v1-prototype-archive`.
