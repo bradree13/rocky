@@ -4,8 +4,8 @@
 **Repository:** `bradree13/rocky` (`/Users/brad/dev/skullcreak/rocky`)  
 **Team:** Gotabot  
 **Author:** Brain (CEO & Chief Strategist)  
-**Date:** December 20, 2026 *(v2.1 — 100% On-Tablet OTP Engine & Zero-OAuth Default)*  
-**Status:** Proposed — Ready for Review & Approval  
+**Date:** December 20, 2026 *(v2.2 — Markdown Playbooks, Antigravity Direct Replay & SHA-Pinned Fast-Path Lockfiles)*  
+**Status:** Approved & In Active Implementation (Phase 0 & Phase 1 Complete)  
 **Companion Document:** [Technical Design & Architecture](TECHNICAL_DESIGN.md)  
 **Archived Prototype:** `archive/v1-cli-prototype` (tag `v1-prototype-archive`)
 
@@ -83,6 +83,19 @@ The v1 prototype of Rocky Bridge proved the shared runtime (`rocky-core`), Andro
    - *Saw 2FA / OTP screen (and saw which app you opened on the tablet to read it)?* -> *"I saw you open **Gmail** (`com.google.android.gm`) on the tablet to grab the verification code. Use on-tablet Gmail for future logins (notification shade first, opening the app only if needed)? [Y/n]"* — **100% on-tablet, zero desktop OAuth setup required!** (Desktop Gmail OAuth / TOTP / manual remain optional overrides.)
    - *Already signed in (0 login steps recorded)?* -> *"Looks like this app stays signed in on the tablet—skipping login automation!"*
 6. Rocky compiles a deterministic **`LoginRecipe`** (`login_recipe.yaml`) capturing the exact observed screen-to-screen login state machine and authenticated-shell fingerprint.
+
+#### v2.2 Upgrade — Human-Editable Markdown Playbook (`login.md`) + Option B Hybrid Execution
+Heuristic XML-diff compilers occasionally mis-infer edge cases (such as toggling *"Use Email"* vs. *"Use Phone"* before typing an address) and emit opaque YAML selector trees that are hard for a user to inspect or fix. Rocky Bridge v2.2 upgrades Stage 1 to **Option B — Markdown Source of Truth + Antigravity Direct Replay/Heal + Locked Deterministic Fast-Path**:
+
+1. **Record (`rocky watch-login`):** Passively captures PHI-redacted UI snapshots, touch coordinates, and the observed on-tablet OTP helper app (e.g., `com.google.android.gm`, `com.google.android.apps.googlevoice`).
+2. **Synthesize (`login.md`):** Antigravity (`agy`) reads the redacted trace and produces a concise, plain-English **Markdown Playbook (`login.md`)** with YAML frontmatter, `## Logged-In Check`, and 2–5 clear numbered steps referencing UI anchors and credential slots (`{{identity.email}}`, `{{secret.password}}`).
+3. **Human Edit:** The user reviews or edits `login.md` directly in plain English if any step needs adjustment (e.g., *"If the phone login screen is shown, tap **Use Email** (`login-use-email-link`) first"*).
+4. **Antigravity Direct Replay & Trace Locking (`rocky replay-login login.md`):**
+   - On first run, after any user edit to `login.md`, or whenever `--agent`/`--heal` is requested, **Antigravity (`agy`)** reads `login.md` and drives the tablet directly via Rocky's secret-safe `rocky driver` primitives (`inspect`, `tap`, `fill-slot`, `fetch-otp`, `verify-logged-in`)—never seeing raw passwords or secrets.
+   - As soon as Antigravity verifies sign-in, Rocky locks the exact verified steps into **`login.lock.json`** pinned to `sha256(login.md)`.
+5. **Zero-Token Deterministic Fast-Path & Self-Heal (Mini-PC Production):**
+   - Whenever `login.lock.json` matches `sha256(login.md)`, Rocky runs the deterministic `LoginPlayer` in **2–4 seconds with 0 LLM tokens** (100% local on the mini PC).
+   - If the app updates its UI and a locked step breaks, Rocky automatically escalates back to Antigravity with `login.md` to self-heal and refresh `login.lock.json`.
 
 ### Stage 2 — Autonomous App Feature Discovery
 1. Now inside the authenticated app, Rocky asks: *"Ready for me to explore the app safely (read-only) to find its features? [Y/n]"*

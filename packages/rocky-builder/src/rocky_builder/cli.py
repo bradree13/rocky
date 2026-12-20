@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
+import json
 import re
 from pathlib import Path
+from typing import Literal
 
 import questionary
 import typer
@@ -12,9 +13,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rocky_core.adb_doctor import run_adb_doctor
+from rocky_core.antigravity import replay_playbook_hybrid
 from rocky_core.device import AndroidDevice, parse_hierarchy
-from rocky_core.login_player import LoginPlayer
-from rocky_core.login_recipe import LoginRecipe
+from rocky_core.driver import RockyTabletDriver
+from rocky_core.login_recipe import FieldSlot
 from rocky_core.pool import list_connected_devices
 from rocky_core.profiles import (
     DEFAULT_CONFIG_PATH,
@@ -25,14 +27,24 @@ from rocky_core.profiles import (
 )
 from rocky_core.viewport import app_nodes, filter_non_system_nodes
 
-from .recorder import PassiveWalkthroughRecorder, compile_login_recipe, prompt_observed_slots
+from .recorder import (
+    PassiveWalkthroughRecorder,
+    prompt_observed_slots,
+    synthesize_login_playbook,
+)
 from .redactor import LocalPhiRedactor
 
 app = typer.Typer(
     name="rocky",
-    help="Rocky Bridge v2 — Walkthrough-First Android App-to-MCP Builder.",
+    help="Rocky Bridge v2.2 — Markdown Playbook & Antigravity Android App-to-MCP Builder.",
     no_args_is_help=True,
 )
+driver_app = typer.Typer(
+    name="driver",
+    help="Secret-safe atomic Android tablet driver invoked by Antigravity during live replay & healing.",
+    no_args_is_help=True,
+)
+app.add_typer(driver_app, name="driver")
 console = Console(stderr=False)
 err_console = Console(stderr=True)
 
@@ -152,13 +164,15 @@ def cmd_init(
 def cmd_watch_login(
     target: str | None = typer.Option(None, "--target", help="USB serial or Wi-Fi host:port"),
     slug: str | None = typer.Option(None, "--slug", help="App bridge slug (auto-inferred if omitted)"),
-    out_dir: Path | None = typer.Option(None, "--out", help="Output directory for login_recipe.yaml & fixtures"),
+    out_dir: Path | None = typer.Option(None, "--out", help="Output directory for login.md & fixtures"),
     deep_link: str | None = typer.Option(None, "--deep-link", help="Optional ACTION_VIEW deep link to open first"),
     poll_interval: float = typer.Option(0.55, "--poll", help="UI snapshot polling interval (seconds)"),
     no_touch_stream: bool = typer.Option(False, "--no-touch-stream", help="Disable adb getevent touch capture"),
+    no_agent: bool = typer.Option(False, "--no-agent", help="Synthesize login.md offline without Antigravity"),
+    model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
 ) -> None:
-    """Stage 1: Watch you sign into an Android app normally and compile a replayable login_recipe.yaml."""
+    """Stage 1: Watch you sign into an Android app normally and synthesize a human-editable login.md."""
     cfg = RockyUserConfig.load(config_path)
     resolved_target = _resolve_target_serial(target, cfg)
 
@@ -222,28 +236,58 @@ def cmd_watch_login(
         user_config=cfg,
         entry_intent_url=deep_link,
     )
-    recipe = compile_login_recipe(
+    md_path, md_text, synth_by = synthesize_login_playbook(
         session,
         slug=resolved_slug,
         clarified=clarified,
         out_dir=target_dir,
+        redactor=redactor,
+        use_agy=not no_agent,
+        model=model,
         bind_config_path=config_path,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
     )
-    recipe_file = target_dir / "login_recipe.yaml"
     console.print(
-        f"[bold green]Compiled replayable LoginRecipe![/bold green] "
-        f"steps={len(recipe.steps)}, shell_selectors={len(recipe.authenticated_shell)}"
+        Panel(
+            md_text.strip(),
+            title=f"Generated Login Playbook ({synth_by}) — {md_path}",
+            border_style="green",
+        )
     )
-    console.print(f"[dim]Saved to {recipe_file} (verify anytime with: uv run rocky replay-login {recipe_file})[/dim]")
+    target_flag = f" --target {report.selected_serial}" if report.selected_serial else ""
+    console.print(
+        f"[bold green]Saved editable playbook to {md_path}[/bold green]\n"
+        f"[dim]Review or edit {md_path} in plain English, then sign out on the tablet and verify + lock with:[/dim]\n"
+        f"  [cyan]uv run rocky replay-login {md_path}{target_flag}[/cyan]"
+    )
 
 
 @app.command("replay-login")
 def cmd_replay_login(
-    recipe_path: Path = typer.Argument(..., help="Path to compiled login_recipe.yaml"),
+    playbook_path: Path = typer.Argument(
+        ...,
+        help="Path to login.md, app work directory, login.lock.json, or legacy login_recipe.yaml",
+    ),
     target: str | None = typer.Option(None, "--target", help="USB serial or Wi-Fi host:port"),
+    agent: bool = typer.Option(
+        False,
+        "--agent",
+        "--heal",
+        help="Force Antigravity direct replay on login.md and refresh login.lock.json",
+    ),
+    fast_only: bool = typer.Option(
+        False,
+        "--fast-only",
+        help="Run zero-token deterministic login.lock.json only (never invoke Antigravity)",
+    ),
     no_auto_otp: bool = typer.Option(False, "--no-auto-otp", help="Pause for manual OTP code instead of auto-fetch"),
+    model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
 ) -> None:
-    """Replay and verify a compiled login_recipe.yaml on the connected tablet."""
+    """Option B Hybrid Replay: Fast-Path login.lock.json (0 tokens) -> Antigravity Auto-Heal & Lock."""
+    if agent and fast_only:
+        err_console.print("[red]Cannot pass both --agent/--heal and --fast-only.[/red]")
+        raise typer.Exit(code=2)
+
     cfg = RockyUserConfig.load()
     resolved_target = _resolve_target_serial(target, cfg)
     report = run_adb_doctor(target=resolved_target, auto_fix=True)
@@ -251,18 +295,179 @@ def cmd_replay_login(
         err_console.print(f"[red]ADB Doctor failed ({report.code}):[/red] {report.message}")
         raise typer.Exit(code=1)
 
-    recipe = LoginRecipe.load(recipe_path)
-    dev = AndroidDevice(package_name=recipe.package_name, serial=report.selected_serial)
-    console.print(f"[cyan]Replaying {len(recipe.steps)} login step(s) for {recipe.app_label} ({recipe.package_name})...[/cyan]")
-    player = LoginPlayer(dev, recipe, user_config=cfg, on_progress=lambda m: console.print(f"[dim]{m}[/dim]"))
-    res = asyncio.run(player.replay(auto_fetch_otp=not no_auto_otp))
+    mode: Literal["auto", "agent", "fast"] = "agent" if agent else ("fast" if fast_only else "auto")
+    res = replay_playbook_hybrid(
+        playbook_path,
+        target_serial=report.selected_serial,
+        mode=mode,
+        no_auto_otp=no_auto_otp,
+        model=model,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
 
-    color = "green" if res.status in {"logged_in", "already_logged_in"} else "yellow"
-    console.print(f"[bold {color}]{res.status}:[/bold {color}] {res.message}")
-    if res.recovery_hint:
-        console.print(f"[dim]Hint: {res.recovery_hint}[/dim]")
-    if res.status not in {"logged_in", "already_logged_in"}:
+    color = "green" if res.ok else "red"
+    badge = f"{res.mode_used.upper()} {'OK' if res.ok else 'FAILED'}"
+    console.print(f"[bold {color}][{badge}][/bold {color}] {res.message}")
+    if res.lockfile_updated and res.lockfile_path:
+        console.print(
+            f"[dim]Next replay will use fast zero-token deterministic mode via {res.lockfile_path} "
+            "unless login.md is edited or UI drifts.[/dim]"
+        )
+    if not res.ok:
         raise typer.Exit(code=1)
+
+
+# ---------------------------------------------------------------------------
+# Secret-safe `rocky driver` primitives invoked by Antigravity (`agy`)
+# ---------------------------------------------------------------------------
+
+def _emit_driver_json(payload: dict) -> None:
+    typer.echo(json.dumps(payload, indent=2))
+    if not payload.get("ok", False):
+        raise typer.Exit(code=1)
+
+
+@driver_app.command("inspect")
+def cmd_driver_inspect(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="Optional JSONL trace log path"),
+    max_elements: int = typer.Option(45, "--max-elements", help="Max elements to return"),
+) -> None:
+    """Inspect current tablet screen elements (compact JSON, passwords masked)."""
+    drv = RockyTabletDriver(serial=target, trace_log=trace_log)
+    _emit_driver_json(drv.inspect(max_elements=max_elements))
+
+
+@driver_app.command("launch")
+def cmd_driver_launch(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    pkg: str = typer.Option(..., "--pkg", help="Android package name"),
+    url: str | None = typer.Option(None, "--url", help="Optional deep-link URL"),
+    wait: float = typer.Option(2.0, "--wait", help="Seconds to wait after launch"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+) -> None:
+    """Launch an Android package or ACTION_VIEW deep link."""
+    drv = RockyTabletDriver(serial=target, package_name=pkg, trace_log=trace_log)
+    _emit_driver_json(drv.launch(package_name=pkg, url=url, wait=wait))
+
+
+@driver_app.command("tap")
+def cmd_driver_tap(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    resource_id: str | None = typer.Option(None, "--id", help="Element resource-id (short or full)"),
+    content_desc: str | None = typer.Option(None, "--desc", help="Element content-desc"),
+    text: str | None = typer.Option(None, "--text", help="Element text"),
+    xy: str | None = typer.Option(None, "--xy", help="Fallback x,y coordinates"),
+    pause: float = typer.Option(1.2, "--pause", help="Seconds to pause after tap"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+) -> None:
+    """Tap an element by semantic selector (or fallback x,y) and record its SelectorChain."""
+    parsed_xy: tuple[int, int] | None = None
+    if xy:
+        parts = [p.strip() for p in xy.split(",")]
+        if len(parts) != 2:
+            _emit_driver_json({"ok": False, "error": f"Invalid --xy format: {xy!r}. Expected 'x,y'."})
+        parsed_xy = (int(parts[0]), int(parts[1]))
+    drv = RockyTabletDriver(serial=target, trace_log=trace_log)
+    _emit_driver_json(
+        drv.tap(
+            resource_id=resource_id,
+            content_desc=content_desc,
+            text=text,
+            xy=parsed_xy,
+            pause=pause,
+        )
+    )
+
+
+@driver_app.command("fill-slot")
+def cmd_driver_fill_slot(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    slug: str = typer.Option(..., "--slug", help="App bridge slug"),
+    slot: str = typer.Option(..., "--slot", help="identity.email|identity.phone|identity.username|identity.display_name|secret.password"),
+    identity: str | None = typer.Option(None, "--identity", help="Named identity from config.yaml"),
+    resource_id: str | None = typer.Option(None, "--id", help="Input resource-id"),
+    content_desc: str | None = typer.Option(None, "--desc", help="Input content-desc"),
+    text: str | None = typer.Option(None, "--text", help="Input hint/text"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+) -> None:
+    """Fill an input field from shared identity/vault slot WITHOUT exposing raw values to LLM."""
+    drv = RockyTabletDriver(serial=target, trace_log=trace_log, config_path=config_path)
+    _emit_driver_json(
+        drv.fill_slot(
+            slot=slot,  # type: ignore[arg-type]
+            slug=slug,
+            identity_name=identity,
+            resource_id=resource_id,
+            content_desc=content_desc,
+            text=text,
+        )
+    )
+
+
+@driver_app.command("fetch-otp")
+def cmd_driver_fetch_otp(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    helper: str = typer.Option("com.google.android.gm", "--helper", help="On-tablet helper package (e.g. com.google.android.gm)"),
+    target_pkg: str | None = typer.Option(None, "--target-pkg", help="Target app package to return to"),
+    sender: str = typer.Option("", "--sender", help="Optional sender/subject hint"),
+    resource_id: str | None = typer.Option(None, "--id", help="OTP input resource-id"),
+    content_desc: str | None = typer.Option(None, "--desc", help="OTP input content-desc"),
+    submit_id: str | None = typer.Option(None, "--submit-id", help="Verify button resource-id"),
+    submit_desc: str | None = typer.Option(None, "--submit-desc", help="Verify button content-desc"),
+    submit_text: str | None = typer.Option(None, "--submit-text", help="Verify button text"),
+    timeout: float = typer.Option(90.0, "--timeout", help="OTP wait timeout in seconds"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+) -> None:
+    """Fetch OTP 100% on-tablet (Notification Shade -> Helper App) and enter/submit it."""
+    drv = RockyTabletDriver(serial=target, package_name=target_pkg or "", trace_log=trace_log)
+    _emit_driver_json(
+        drv.fetch_otp(
+            helper_package=helper,
+            target_package=target_pkg,
+            sender_hint=sender,
+            resource_id=resource_id,
+            content_desc=content_desc,
+            submit_id=submit_id,
+            submit_desc=submit_desc,
+            submit_text=submit_text,
+            timeout_s=timeout,
+        )
+    )
+
+
+@driver_app.command("verify-logged-in")
+def cmd_driver_verify_logged_in(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    pkg: str = typer.Option(..., "--pkg", help="Target app package"),
+    expect_id: list[str] = typer.Option([], "--expect-id", help="Expected logged-in resource-id(s)"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+) -> None:
+    """Verify the authenticated app shell is visible and lock authenticated_shell selectors."""
+    drv = RockyTabletDriver(serial=target, package_name=pkg, trace_log=trace_log)
+    _emit_driver_json(drv.verify_logged_in(package_name=pkg, expected_ids=expect_id or None))
+
+
+@driver_app.command("back")
+def cmd_driver_back(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+) -> None:
+    """Press Android Back."""
+    drv = RockyTabletDriver(serial=target, trace_log=trace_log)
+    _emit_driver_json(drv.back())
+
+
+@driver_app.command("wait")
+def cmd_driver_wait(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    seconds: float = typer.Option(2.0, "--seconds", help="Seconds to wait"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+) -> None:
+    """Pause briefly while a screen loads."""
+    drv = RockyTabletDriver(serial=target, trace_log=trace_log)
+    _emit_driver_json(drv.wait(seconds=seconds))
 
 
 @app.command("devices")

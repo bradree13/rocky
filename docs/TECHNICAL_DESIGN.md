@@ -162,6 +162,33 @@ Keeping OTP retrieval entirely on the tablet eliminates desktop OAuth setup and 
 
 ---
 
+### 3.4 Option B Hybrid Playbook Architecture (`login.md` + `rocky driver` + `login.lock.json`)
+
+```mermaid
+flowchart LR
+    W["rocky watch-login<br/>(Redacted XML + Touch Trace)"] --> S["Antigravity Synthesizer<br/>(or offline fallback)"]
+    S --> MD["login.md<br/>(Human-Editable Source of Truth)"]
+    U["User Review / Plain-English Edit"] -.-> MD
+    MD --> CHK{"login.lock.json<br/>exists & sha256 matches?"}
+    CHK -->|"Yes (Production Fast-Path)"| FAST["Deterministic LoginPlayer<br/>(2-4s, 0 LLM tokens, local mini PC)"]
+    FAST -->|"Success"| DONE["Authenticated Shell Ready"]
+    FAST -->|"UI Drift Failure"| AGY["Antigravity Direct Replay (`agy -p`)<br/>via secret-safe `rocky driver`"]
+    CHK -->|"Missing or login.md Edited"| AGY
+    AGY -->|"Verified Trace JSONL"| LOCK["Write / Refresh login.lock.json<br/>(pinned to sha256(login.md))"]
+    LOCK --> DONE
+```
+
+**Key Modules Implemented in v2.2:**
+- **`rocky_core.playbook`** (`LoginPlaybook`, `LoginLockfile`, `DriverTraceEvent`): Parses YAML-frontmatter `login.md`, computes `sha256(login.md)` freshness checks, and compiles verified `rocky driver` JSONL trace events into a spotless, zero-noise `LoginRecipe` stored in `login.lock.json`.
+- **`rocky_core.driver`** (`RockyTabletDriver` / `rocky driver` CLI): Secret-safe atomic ADB primitives invoked by Antigravity:
+  - `inspect` — compact JSON element tree with `[PASSWORD]` masking and generic Android ID / UUID filtering.
+  - `launch` / `tap` / `back` / `wait` — semantic selector resolution + pre-action `when_screen_has` fingerprinting.
+  - `fill-slot` — resolves `identity.email`, `identity.phone`, `identity.username`, or `secret.password` locally from `~/.config/rocky/config.yaml` and `SecretStore` without ever exposing raw values to Antigravity's stdout or prompt context.
+  - `fetch-otp` — invokes the 100% On-Tablet 2-Stage OTP Engine (`OnTabletOtpProvider`: Notification Shade → Direct Helper App → Return), enters the code, and taps Verify.
+  - `verify-logged-in` — confirms foreground package and records stable `authenticated_shell` selectors (`tab-*` / nav chrome).
+- **`rocky_core.antigravity`** (`find_agy_binary`, `run_agy_prompt`, `run_playbook_with_agy`, `replay_playbook_hybrid`): Orchestrates `agy -p ... --dangerously-skip-permissions --output-format stream-json` with concurrent stderr draining, live progress streaming, automatic Fast-Path → Antigravity self-healing, and explicit `--agent`/`--heal` and `--fast-only` modes.
+- **`rocky_builder.recorder.playbook_synthesizer`**: Converts `WalkthroughSession` into PHI-redacted `walkthrough_trace.json` and synthesizes clean `login.md` via Antigravity (or improved offline deterministic fallback when `--no-agent` is passed).
+
 ## 4. Deep Dive: Stage 2 & Stage 3 — App Discovery & Two-Tier Feature Taxonomy
 
 ### 4.1 Three Capability Buckets -> Two Runtime Safety Tiers
