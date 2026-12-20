@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rocky_core.adb_doctor import run_adb_doctor
-from rocky_core.antigravity import replay_playbook_hybrid
+from rocky_core.antigravity import check_agy_auth, replay_playbook_hybrid
 from rocky_core.device import AndroidDevice, parse_hierarchy
 from rocky_core.driver import RockyTabletDriver
 from rocky_core.login_recipe import FieldSlot
@@ -81,7 +81,14 @@ def cmd_doctor(
         table.add_row("Screen / Lock", f"{'ON' if report.screen_on else 'OFF'} / {'LOCKED' if report.locked else 'UNLOCKED'}")
         table.add_row("Foreground App", report.foreground_package or "-")
         table.add_row("Taskbar Packages", ", ".join(report.taskbar_packages) or "none")
+    agy_auth = check_agy_auth()
+    table.add_row(
+        "Antigravity (`agy`)",
+        f"[green]{agy_auth.detail}[/green]" if agy_auth.ok else f"[yellow]{agy_auth.detail}[/yellow]",
+    )
     console.print(table)
+    if not agy_auth.ok and agy_auth.fix_hint:
+        console.print(f"[yellow]Antigravity Auth Hint:[/yellow]\n{agy_auth.fix_hint}")
     console.print(f"[bold]Summary:[/bold] {report.message}")
 
     if report.fix_steps:

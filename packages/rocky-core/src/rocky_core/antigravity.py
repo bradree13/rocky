@@ -81,6 +81,48 @@ def find_agy_binary() -> Path | None:
     return None
 
 
+
+@dataclass
+class AgyAuthStatus:
+    ok: bool
+    detail: str
+    fix_hint: str | None = None
+
+
+def check_agy_auth(timeout_s: float = 8.0) -> AgyAuthStatus:
+    """Fast preflight check via `agy login --status` (catches locked macOS Keychain exit 36)."""
+    agy_bin = find_agy_binary()
+    if agy_bin is None:
+        return AgyAuthStatus(
+            ok=False,
+            detail="Antigravity CLI (`agy`) not found.",
+            fix_hint="Install `agy` or ensure ~/.local/bin is on PATH.",
+        )
+    try:
+        proc = subprocess.run(
+            [str(agy_bin), "login", "--status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return AgyAuthStatus(
+            ok=False,
+            detail="Timed out checking `agy login --status`.",
+            fix_hint="Run `agy login --status` in your terminal to verify Antigravity CLI health.",
+        )
+    out = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode == 0:
+        return AgyAuthStatus(ok=True, detail=out or "Signed in.")
+    fix = (
+        "If you are in an SSH or remote terminal on macOS, unlock your login keychain first:\n"
+        "  security unlock-keychain ~/Library/Keychains/login.keychain-db\n"
+        "Then verify with `agy login --status` (or sign in with `agy login`)."
+    )
+    return AgyAuthStatus(ok=False, detail=out or f"agy login --status exited {proc.returncode}", fix_hint=fix)
+
+
 def _default_rocky_driver_cmd() -> str:
     """Return a shell-safe command prefix that invokes `rocky driver` reliably from any cwd."""
     py = shlex.quote(sys.executable)
@@ -104,6 +146,13 @@ def run_agy_prompt(
             error="Antigravity CLI (`agy`) not found on PATH or ~/.local/bin/agy.",
         )
 
+    auth = check_agy_auth()
+    if not auth.ok:
+        msg = f"Antigravity CLI is not authenticated in this shell ({auth.detail})."
+        if auth.fix_hint:
+            msg += f"\n{auth.fix_hint}"
+        return AgyRunResult(ok=False, text="", error=msg)
+
     cmd = [
         str(agy_bin),
         "-p",
@@ -122,6 +171,7 @@ def run_agy_prompt(
     started = time.monotonic()
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
