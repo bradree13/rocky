@@ -15,6 +15,7 @@ from .otp import (
     AndroidNotificationOtpProvider,
     GmailOtpProvider,
     GoogleVoiceOtpProvider,
+    OnTabletOtpProvider,
     OtpFetchError,
     OtpProvider,
     TotpOtpProvider,
@@ -145,8 +146,26 @@ class LoginPlayer:
     def _build_otp_provider(self, step: LoginStep, runtime: ResolvedAppRuntime) -> OtpProvider | None:
         if self.otp_provider is not None:
             return self.otp_provider
+        if step.otp_kind == "manual":
+            return None
+
         ch = runtime.otp_channel
-        if ch is None or ch.type == "manual" or step.otp_kind == "manual":
+        helper_pkg = (
+            step.otp_helper_package
+            or self.recipe.otp_helper_package
+            or (ch.helper_package if ch and ch.type == "tablet_app" else None)
+        )
+        if helper_pkg and (step.otp_kind == "tablet_app" or (ch is not None and ch.type == "tablet_app") or ch is None):
+            hints = [h for h in (step.otp_sender_hint, self.recipe.app_label) if h]
+            return OnTabletOtpProvider(
+                self.device,
+                helper_package=helper_pkg,
+                target_package=self.recipe.package_name,
+                keyword_hints=hints,
+                on_progress=self.on_progress,
+            )
+
+        if ch is None or ch.type == "manual":
             return None
         if ch.type == "gmail_oauth":
             query = f'from:{step.otp_sender_hint} "code"' if step.otp_sender_hint else '"verification code" OR "login code"'

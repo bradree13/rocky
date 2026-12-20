@@ -11,7 +11,7 @@ from datetime import datetime
 from ..device import AndroidDevice
 from .base import DEFAULT_OTP_PATTERNS, OtpCode, OtpFetchError, extract_otp_code
 
-NOTIF_TEXT_RE = re.compile(r"android\.(?:text|bigText|title)=String\s*\(([^)]+)\)")
+NOTIF_TEXT_RE = re.compile(r"android\.(?:text|bigText|title)=(?:SpannableStringBuilder|SpannableString|String)\s*\(([^)]+)\)")
 
 
 class AndroidNotificationOtpProvider:

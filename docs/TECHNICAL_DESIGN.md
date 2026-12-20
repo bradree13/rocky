@@ -4,7 +4,7 @@
 **Repository:** `bradree13/rocky` (`/Users/brad/dev/skullcreak/rocky`)  
 **Team:** Gotabot  
 **Author:** Brain (CEO & Chief Strategist)  
-**Date:** December 20, 2026 *(v2.0 — Clean-Slate Walkthrough-First Architecture)*  
+**Date:** December 20, 2026 *(v2.1 — 100% On-Tablet 2-Stage OTP Engine)*  
 **Status:** Proposed — Engineering Blueprint  
 **Companion Document:** [Product Requirements Document (PRD)](PRD.md)  
 **Archived Prototype:** `archive/v1-cli-prototype` (tag `v1-prototype-archive`)
@@ -135,17 +135,28 @@ steps:
     submit_selector_chain:
       - {resource_id: "signIn"}
   - step: 3
-    when_screen_has: [{text_regex: "verification\\s+code"}]
+    when_screen_has: [{resource_id: "otpInput"}]
     action: "otp_verify"
-    otp_kind: "email"
+    otp_kind: "tablet_app"
+    otp_helper_package: "com.google.android.gm"   # Auto-detected from user's walkthrough!
     otp_sender_hint: "commonspirit.org"
-    input_selector_chain:
+    selector_chain:
       - {resource_id: "otpInput"}
       - {class_name: "EditText"}
     submit_selector_chain:
       - {text: "Verify", clickable_only: true}
-    manual_fallback_tool: "submit_verification_code"
 ```
+
+### 3.3 100% On-Tablet 2-Stage OTP Engine (`rocky_core.otp.tablet_app.OnTabletOtpProvider`)
+
+Keeping OTP retrieval entirely on the tablet eliminates desktop OAuth setup and supports **any** email, SMS, messaging, or authenticator app installed on the tablet (`Gmail`, `Google Voice`, `Outlook`, `Google Messages`, `Samsung Messages`, `Authenticator`, etc.):
+
+1. **Auto-Detection During `watch-login`:** When the user switches away from the target app during login to read a verification code, Rocky ignores Android Recents/Launcher clutter (`com.android.launcher3`, `task_view_single`) and captures the real helper app package (`observed_otp_helper_package`, e.g., `com.google.android.gm`) onto the session.
+2. **Stage A — Notification Shade First (Zero App-Switch, `< 1s`):** Polls `adb shell dumpsys notification --noredact`, parsing each `NotificationRecord` block (`pkg=...`, `mUpdateTimeMs=...`, `android.title|text|bigText=(?:SpannableString|SpannableStringBuilder|String) (...)`). Matches strictly on `pkg == otp_helper_package` and `mUpdateTimeMs >= requested_at_ms - 15_000`. If the 6-digit code is present, Rocky types it immediately **without ever backgrounding the target app**.
+3. **Stage B — Direct Helper App Reader (Automatic Fallback):** If Stage A does not find the code within the grace window (e.g., muted notifications, truncated email body, or authenticator app), Rocky launches `otp_helper_package` directly via `device.launch_app(otp_helper_package, stop_first=False)` (never via fragile Recents positions):
+   - Checks visible inbox/list preview nodes first (Google Voice, Messages, and Gmail often show the 6-digit code directly in the top preview line).
+   - If not in the preview, taps the newest matching fresh row (matching `otp_sender_hint` / `app_label` or the top clickable list row), reads the opened message body (excluding Android 16 taskbar nodes via `app_nodes()`), extracts the 6-digit code, presses Back once cleanly, and immediately returns to `target_package` via `device.launch_app(target_package, stop_first=False)`.
+4. **Stage C — Optional Power-User Overrides:** Desktop Gmail OAuth (`gmail_oauth`), RFC 6238 TOTP (`totp`), and manual `submit_verification_code` remain supported as optional overrides—never required.
 
 - **HITL Fallback Built In:** If `LoginPlayer` encounters an unexpected CAPTCHA, biometric gate, or unrecognized screen at runtime, it halts cleanly and returns `LoginResult(status="manual_action_required", recovery_hint=...)`—never attempting bypass!
 
@@ -263,7 +274,7 @@ rocky/                                      # Single uv workspace monorepo (1 .v
 │   │       ├── selectors.py                # Ranked SelectorChain + drift warnings
 │   │       ├── navigation.py               # wait_for_screens, scroll_down/up, disclosure expansion
 │   │       ├── pagination.py               # scroll_and_collect, open_detail_verified()
-│   │       ├── otp/                        # Gmail, Google Voice (in-process), Android Notification, TOTP
+│   │       ├── otp/                        # OnTabletOtpProvider (Notif->App), Gmail OAuth (opt), Google Voice, TOTP
 │   │       ├── login_player.py             # Executes compiled login_recipe.yaml + HITL pause on CAPTCHA
 │   │       ├── approval.py                 # Server-side Tier 2 Prepare->Approve->Commit + policies.yaml evaluator
 │   │       ├── mcp_app.py                  # MCP 2.x wrapper: flat schemas, is_error=True, stderr-only, timeouts

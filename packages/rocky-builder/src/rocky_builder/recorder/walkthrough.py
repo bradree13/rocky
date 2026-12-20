@@ -54,16 +54,21 @@ GENERIC_ANDROID_IDS = frozenset({
     "navigationbarbackground",
 })
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
-IGNORED_HELPER_PACKAGES = frozenset({
+SYSTEM_LAUNCHER_PACKAGES = frozenset({
     "com.android.launcher3",
     "com.google.android.apps.nexuslauncher",
     "com.sec.android.app.launcher",
     "com.android.systemui",
+})
+KNOWN_OTP_HELPER_PACKAGES = frozenset({
     "com.google.android.gm",
     "com.google.android.apps.googlevoice",
     "com.google.android.apps.messaging",
     "com.samsung.android.messaging",
+    "com.microsoft.office.outlook",
     "com.google.android.apps.authenticator2",
+    "com.authy.authy",
+    "me.proton.android.mail",
 })
 IGNORED_CLIPBOARD_LABELS = frozenset({"paste", "copy", "cut", "select all", "autofill", "more options"})
 EMAIL_SHAPE_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -106,6 +111,7 @@ class WalkthroughSession(BaseModel):
     frames: list[RecordedFrame] = Field(default_factory=list)
     actions: list[ObservedAction] = Field(default_factory=list)
     observed_slots: list[SlotGuess] = Field(default_factory=list)
+    observed_otp_helper_package: str | None = None
 
 
 def node_to_selector_chain(node: UiNode) -> list[Locator]:
@@ -416,6 +422,7 @@ class PassiveWalkthroughRecorder:
         frames: list[RecordedFrame] = []
         actions: list[ObservedAction] = []
         step_counter = 1
+        observed_helper_pkg: str | None = None
 
         try:
             prev_frame, prev_nodes = self._snapshot(0)
@@ -427,15 +434,17 @@ class PassiveWalkthroughRecorder:
                 touches = touch_stream.drain() if touch_stream else []
                 cur_frame, cur_nodes = self._snapshot(len(frames))
 
-                # Ignore temporary switches to Gmail / Recents / Launcher / SMS apps while user grabs an OTP code
-                if (
-                    cur_frame.package_name != self.device.package_name
-                    and (
-                        cur_frame.package_name in IGNORED_HELPER_PACKAGES
-                        or "launcher" in cur_frame.package_name.lower()
-                    )
-                ):
-                    continue
+                # Ignore Launcher/Recents clutter; if user opens an OTP helper app (Gmail, Google Voice, Messages, etc.),
+                # record its package automatically without polluting login steps!
+                if cur_frame.package_name != self.device.package_name:
+                    cur_pkg_low = cur_frame.package_name.lower()
+                    if cur_frame.package_name in SYSTEM_LAUNCHER_PACKAGES or "launcher" in cur_pkg_low:
+                        continue
+                    if cur_frame.package_name in KNOWN_OTP_HELPER_PACKAGES or prev_frame.has_otp_hint:
+                        if observed_helper_pkg != cur_frame.package_name:
+                            observed_helper_pkg = cur_frame.package_name
+                            self._emit(f"  [Detected on-tablet OTP helper app: {observed_helper_pkg}]")
+                        continue
 
                 sig_changed = cur_frame.signature != prev_frame.signature
                 pkg_changed = cur_frame.package_name != prev_frame.package_name
@@ -481,4 +490,5 @@ class PassiveWalkthroughRecorder:
             frames=frames,
             actions=actions,
             observed_slots=observed_slots,  # type: ignore[arg-type]
+            observed_otp_helper_package=observed_helper_pkg,
         )

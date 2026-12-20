@@ -8,6 +8,7 @@ from pathlib import Path
 import questionary
 from rocky_core.device import parse_hierarchy
 from rocky_core.login_recipe import FieldFillSpec, LoginRecipe, LoginStep, OtpKind
+from rocky_core.otp import friendly_helper_name
 from rocky_core.profiles import AppBindingConfig, RockyUserConfig
 from rocky_core.secrets import SecretStore
 from rocky_core.selectors import Locator
@@ -22,6 +23,7 @@ class ClarifiedSlots:
     password_secret_ref: str | None = None
     otp_kind: OtpKind = "none"
     otp_channel_name: str | None = None
+    otp_helper_package: str | None = None
     otp_sender_hint: str | None = None
     entry_intent_url: str | None = None
 
@@ -82,52 +84,85 @@ def prompt_observed_slots(
 
     otp_kind: OtpKind = "none"
     chosen_otp_channel = otp_channel_name
+    chosen_helper_pkg = session.observed_otp_helper_package
     chosen_sender = otp_sender_hint
-    if "otp_code" in slots:
+    if "otp_code" in slots or chosen_helper_pkg:
         identity = cfg.identities.get(chosen_identity) if chosen_identity else None
         if non_interactive:
-            if chosen_otp_channel and chosen_otp_channel in cfg.otp_channels:
-                ch_type = cfg.otp_channels[chosen_otp_channel].type
-            elif identity and identity.default_email_otp:
+            if chosen_helper_pkg and not chosen_otp_channel:
+                otp_kind = "tablet_app"
+            elif chosen_otp_channel and chosen_otp_channel in cfg.otp_channels:
+                ch_cfg = cfg.otp_channels[chosen_otp_channel]
+                if ch_cfg.type == "tablet_app":
+                    otp_kind = "tablet_app"
+                    chosen_helper_pkg = chosen_helper_pkg or ch_cfg.helper_package
+                elif ch_cfg.type == "gmail_oauth":
+                    otp_kind = "email"
+                elif ch_cfg.type in {"rocky_bridge_sms", "google_voice_mcp", "android_notification"}:
+                    otp_kind = "sms"
+                elif ch_cfg.type == "totp":
+                    otp_kind = "totp"
+                else:
+                    otp_kind = "manual"
+            elif identity and identity.default_email_otp and identity.default_email_otp in cfg.otp_channels:
                 chosen_otp_channel = identity.default_email_otp
-                ch_type = cfg.otp_channels[chosen_otp_channel].type if chosen_otp_channel in cfg.otp_channels else "gmail_oauth"
+                ch_cfg = cfg.otp_channels[chosen_otp_channel]
+                otp_kind = "tablet_app" if ch_cfg.type == "tablet_app" else "email"
+                if ch_cfg.type == "tablet_app":
+                    chosen_helper_pkg = ch_cfg.helper_package
             else:
-                ch_type = "manual"
-            otp_kind = (
-                "email"
-                if ch_type == "gmail_oauth"
-                else ("sms" if ch_type in {"rocky_bridge_sms", "google_voice_mcp", "android_notification"} else ("totp" if ch_type == "totp" else "manual"))
-            )
+                otp_kind = "manual"
         else:
-            ch_keys = list(cfg.otp_channels.keys())
-            choices = [
-                f"{k} ({cfg.otp_channels[k].type})" for k in ch_keys
-            ] + ["manual — Ask me for the verification code each time"]
-            picked_ch = questionary.select(
-                "I saw a verification code screen! Where did that code arrive?",
-                choices=choices,
-            ).ask()
-            if picked_ch and not picked_ch.startswith("manual"):
-                chosen_otp_channel = picked_ch.split(" ", 1)[0]
-                ch_type = cfg.otp_channels[chosen_otp_channel].type
-                otp_kind = (
-                    "email"
-                    if ch_type == "gmail_oauth"
-                    else ("sms" if ch_type in {"rocky_bridge_sms", "google_voice_mcp", "android_notification"} else ("totp" if ch_type == "totp" else "manual"))
+            choices: list[str] = []
+            if chosen_helper_pkg:
+                choices.append(
+                    f"tablet_app — {friendly_helper_name(chosen_helper_pkg)} (auto-detected: notification shade first, open app if needed)"
                 )
+            for k, ch_cfg in cfg.otp_channels.items():
+                desc = f"{ch_cfg.type}: {ch_cfg.helper_package}" if ch_cfg.helper_package else ch_cfg.type
+                choices.append(f"{k} ({desc})")
+            choices.append("manual — Ask me for the verification code each time")
+
+            prompt_q = (
+                f"I saw you get the verification code from {friendly_helper_name(chosen_helper_pkg)}! How should Rocky fetch it?"
+                if chosen_helper_pkg
+                else "I saw a verification code screen! Where did that code arrive?"
+            )
+            picked_ch = questionary.select(prompt_q, choices=choices).ask()
+            if picked_ch and picked_ch.startswith("tablet_app"):
+                otp_kind = "tablet_app"
+                chosen_otp_channel = None
+            elif picked_ch and not picked_ch.startswith("manual"):
+                chosen_otp_channel = picked_ch.split(" ", 1)[0]
+                ch_cfg = cfg.otp_channels[chosen_otp_channel]
+                if ch_cfg.type == "tablet_app":
+                    otp_kind = "tablet_app"
+                    chosen_helper_pkg = ch_cfg.helper_package
+                elif ch_cfg.type == "gmail_oauth":
+                    otp_kind = "email"
+                elif ch_cfg.type in {"rocky_bridge_sms", "google_voice_mcp", "android_notification"}:
+                    otp_kind = "sms"
+                elif ch_cfg.type == "totp":
+                    otp_kind = "totp"
+                else:
+                    otp_kind = "manual"
+            else:
+                otp_kind = "manual"
+                chosen_helper_pkg = None
+
+            if otp_kind != "manual":
                 hint = questionary.text(
-                    "Optional sender domain or SMS shortcode hint (e.g. commonspirit.org or 98626, blank to skip):",
+                    "Optional sender keyword or shortcode hint (e.g. Form Health, commonspirit, 98626 — blank to auto-match):",
                     default="",
                 ).ask()
                 chosen_sender = (hint or "").strip() or None
-            else:
-                otp_kind = "manual"
 
     return ClarifiedSlots(
         identity_name=chosen_identity,
         password_secret_ref=password_ref,
         otp_kind=otp_kind,
         otp_channel_name=chosen_otp_channel,
+        otp_helper_package=chosen_helper_pkg,
         otp_sender_hint=chosen_sender,
         entry_intent_url=entry_intent_url,
     )
@@ -263,6 +298,7 @@ def compile_login_recipe(
                     action="otp_verify",
                     selector_chain=list(act.target_selector_chain),
                     otp_kind=clarified.otp_kind,
+                    otp_helper_package=clarified.otp_helper_package,
                     otp_sender_hint=clarified.otp_sender_hint,
                     note=act.note,
                 )
@@ -286,6 +322,7 @@ def compile_login_recipe(
         entry_intent_url=clarified.entry_intent_url,
         identity_name=clarified.identity_name,
         otp_channel_name=clarified.otp_channel_name,
+        otp_helper_package=clarified.otp_helper_package,
         authenticated_shell=_extract_final_shell_locators(session),
         steps=steps,
         reference_fixtures=ref_fixtures,

@@ -4,7 +4,7 @@
 **Repository:** `bradree13/rocky` (`/Users/brad/dev/skullcreak/rocky`)  
 **Team:** Gotabot  
 **Author:** Brain (CEO & Chief Strategist)  
-**Date:** December 20, 2026 *(v2.0 — Clean-Slate Redesign After v1 Archive)*  
+**Date:** December 20, 2026 *(v2.1 — 100% On-Tablet OTP Engine & Zero-OAuth Default)*  
 **Status:** Proposed — Ready for Review & Approval  
 **Companion Document:** [Technical Design & Architecture](TECHNICAL_DESIGN.md)  
 **Archived Prototype:** `archive/v1-cli-prototype` (tag `v1-prototype-archive`)
@@ -50,7 +50,7 @@ The v1 prototype of Rocky Bridge proved the shared runtime (`rocky-core`), Andro
 4. **Two-Phase Implementation Delivery:**
    - **Build Phase 1 (Safe Tier 1 First):** Immediately generates, tests, and verifies all approved **Tier 1** safe features so the user gets immediate value with zero risk.
    - **Build Phase 2 (Gated Tier 2 Second):** Implements approved **Tier 2** features—using optional Show-Me-Once demonstration right up to (without tapping) the final Send/Order button—and enforces server-side HITL approval / pre-approval gates.
-5. **Single Monorepo Library & Shared Identity/OTP Registry:** All generated and migrated bridges live in `rocky/library/` (with zero personal data in git), running from one `uv` workspace (`rocky serve <app>`), while identities (`brad`) and OTP channels (Gmail OAuth, Google Voice SMS, Android notifications, TOTP) live once in `~/.config/rocky/config.yaml`.
+5. **Single Monorepo Library & Shared Identity/OTP Registry:** All generated and migrated bridges live in `rocky/library/` (with zero personal data in git), running from one `uv` workspace (`rocky serve <app>`), while identities (`brad`) and on-tablet OTP helper channels (on-tablet Gmail, Google Voice, Messages, Outlook, or optional API overrides) live once in `~/.config/rocky/config.yaml`.
 6. **Zero-Friction Connection Preflight:** Built-in ADB doctor automatically checks USB and Wi-Fi ADB connectivity (including diagnosing macOS Local Network `No route to host` daemon locks cleanly with exact fix instructions).
 
 ### 3.2 Non-Goals
@@ -80,7 +80,7 @@ The v1 prototype of Rocky Bridge proved the shared runtime (`rocky-core`), Andro
 5. **Targeted Post-Walkthrough Questions (ONLY for what Rocky actually observed):**
    - *Saw username/email input or profile picker?* -> *"Use your shared Rocky profile `brad` (`bradree13@gmail.com` / display name `Brad`) for this field? [Y/n]"*
    - *Saw password input?* -> *"Enter the password once to store encrypted in Rocky's local vault (never saved in code)."*
-   - *Saw 2FA / OTP screen?* -> *"I saw a verification code screen at Step 3. Where did that code arrive? [1] Gmail (`gmail_brad`), [2] Text / Google Voice (`sms_google_voice`), [3] Tablet notification shade, [4] Authenticator (TOTP), [5] Ask me manually each time."*
+   - *Saw 2FA / OTP screen (and saw which app you opened on the tablet to read it)?* -> *"I saw you open **Gmail** (`com.google.android.gm`) on the tablet to grab the verification code. Use on-tablet Gmail for future logins (notification shade first, opening the app only if needed)? [Y/n]"* — **100% on-tablet, zero desktop OAuth setup required!** (Desktop Gmail OAuth / TOTP / manual remain optional overrides.)
    - *Already signed in (0 login steps recorded)?* -> *"Looks like this app stays signed in on the tablet—skipping login automation!"*
 6. Rocky compiles a deterministic **`LoginRecipe`** (`login_recipe.yaml`) capturing the exact observed screen-to-screen login state machine and authenticated-shell fingerprint.
 
@@ -132,7 +132,10 @@ Discovered 6 capabilities in Amazon Shopping / Pharmacy:
 - **FR-1.1:** Observe a human signing into any Android app on a connected device without requiring upfront auth-archetype questions.
 - **FR-1.2:** Capture screen transitions by combining UI hierarchy snapshots (`dump_hierarchy()`), foreground package/activity monitoring (`dumpsys window`), and touch/input event correlation (`adb shell getevent` / focus-change detection) so Rocky identifies *which exact node* the user tapped or typed into on each screen.
 - **FR-1.3:** Immediately redact `password="true"` values to `[PASSWORD]` and scrub PHI/PII locally before storing any trace artifact.
-- **FR-1.4:** Ask post-walkthrough questions **only** for observed slots (username/profile, password vaulting, OTP channel/source).
+- **FR-1.4:** Automatically detect which helper app package the user opened on the tablet to retrieve an OTP code (`com.google.android.gm`, `com.google.android.apps.googlevoice`, `com.microsoft.office.outlook`, `com.google.android.apps.messaging`, Authenticator, etc.) while keeping Recents/Launcher taps out of `login_recipe.yaml`, and ask post-walkthrough questions **only** for observed slots.
+- **FR-1.4b (100% On-Tablet 2-Stage OTP Retrieval):** Execute OTP retrieval entirely on the tablet with zero cloud OAuth setup by default:
+  1. **Stage A (Notification Shade First — Zero App-Switch):** Poll `dumpsys notification --noredact` filtered to `otp_helper_package` and fresh `mUpdateTimeMs >= requested_at` (supporting `String`, `SpannableString`, and `SpannableStringBuilder`).
+  2. **Stage B (Direct On-Tablet Helper App Fallback):** If the notification is muted/truncated (or the helper is an authenticator app), launch `otp_helper_package` directly via `launch_app()` (never via fragile Recents), extract the fresh 6-digit code from the visible preview or top matching message, and switch immediately back to the target app.
 - **FR-1.5:** Compile a structured, replayable `LoginRecipe` (`login_recipe.yaml`) capable of re-authenticating the app automatically when a session expires (or pausing cleanly for HITL on CAPTCHAs/biometrics).
 
 ### FR-2: Autonomous Safe App Discovery Crawler

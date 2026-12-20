@@ -99,8 +99,8 @@ def cmd_init(
         display_name = display_name or questionary.text("Display name (for profile pickers):", default="Brad").ask()
         email = email or questionary.text("Default email / username:", default="bradree13@gmail.com").ask()
         gmail_token = gmail_token or questionary.text(
-            "Gmail OAuth token JSON path (blank to skip):",
-            default="~/.google-mcp/tokens/bradree13.json",
+            "Optional desktop Gmail OAuth token JSON (leave blank to use 100% on-tablet Gmail app):",
+            default="",
         ).ask()
         attached = [d.serial for d in list_connected_devices() if d.state == "device"]
         default_serial = device_serial or (attached[0] if attached else "192.168.1.251:5555")
@@ -112,30 +112,33 @@ def cmd_init(
     identity_id = identity_id or "default"
     display_name = display_name or identity_id.title()
 
-    email_otp_key: str | None = None
-    if gmail_token:
+    cfg.otp_channels.setdefault(
+        "tablet_gmail",
+        OtpChannelConfig(type="tablet_app", helper_package="com.google.android.gm"),
+    )
+    cfg.otp_channels.setdefault(
+        "tablet_google_voice",
+        OtpChannelConfig(type="tablet_app", helper_package="com.google.android.apps.googlevoice"),
+    )
+    cfg.otp_channels.setdefault(
+        "tablet_messages",
+        OtpChannelConfig(type="tablet_app", helper_package="com.google.android.apps.messaging"),
+    )
+    email_otp_key = "tablet_gmail"
+    if gmail_token and gmail_token.strip():
         email_otp_key = f"gmail_{identity_id}"
         cfg.otp_channels[email_otp_key] = OtpChannelConfig(
             type="gmail_oauth",
             email=email,
-            token_path=gmail_token,
+            token_path=gmail_token.strip(),
         )
-
-    cfg.otp_channels.setdefault(
-        "sms_google_voice",
-        OtpChannelConfig(type="rocky_bridge_sms", bridge="google-voice", supports_24h_clock=True),
-    )
-    cfg.otp_channels.setdefault(
-        "sms_tablet_notif",
-        OtpChannelConfig(type="android_notification", supports_24h_clock=True),
-    )
 
     cfg.identities[identity_id] = IdentityConfig(
         display_name=display_name,
         username=email,
         email=email,
         default_email_otp=email_otp_key,
-        default_sms_otp="sms_google_voice",
+        default_sms_otp="tablet_google_voice",
     )
 
     if device_serial:

@@ -28,7 +28,7 @@ LoginActionType = Literal[
     "wait_hitl",
 ]
 
-OtpKind = Literal["none", "email", "sms", "totp", "manual"]
+OtpKind = Literal["none", "tablet_app", "email", "sms", "totp", "manual"]
 
 
 class FieldFillSpec(BaseModel):
@@ -50,6 +50,7 @@ class LoginStep(BaseModel):
     fields: list[FieldFillSpec] = Field(default_factory=list)
     submit_selector_chain: list[Locator] = Field(default_factory=list)
     otp_kind: OtpKind = "none"
+    otp_helper_package: str | None = None
     otp_sender_hint: str | None = None
     url: str | None = None
     note: str = ""
@@ -65,6 +66,7 @@ class LoginRecipe(BaseModel):
     entry_intent_url: str | None = None
     identity_name: str | None = None
     otp_channel_name: str | None = None
+    otp_helper_package: str | None = None
     authenticated_shell: list[Locator] = Field(default_factory=list)
     steps: list[LoginStep] = Field(default_factory=list)
     reference_fixtures: list[str] = Field(default_factory=list)

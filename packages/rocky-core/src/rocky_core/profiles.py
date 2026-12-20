@@ -24,6 +24,7 @@ class OtpChannelConfig(BaseModel):
     """Named authentication code source defined once and referenced by identities/apps."""
 
     type: Literal[
+        "tablet_app",
         "gmail_oauth",
         "rocky_bridge_sms",
         "google_voice_mcp",
@@ -33,6 +34,7 @@ class OtpChannelConfig(BaseModel):
     ]
     email: str | None = None
     token_path: str | None = None
+    helper_package: str | None = None
     bridge: str = "google-voice"
     device_serial: str | None = None
     supports_24h_clock: bool = True
