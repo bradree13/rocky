@@ -23,6 +23,9 @@ from rocky_core.profiles import (
 from rocky_core.secrets import SecretStore
 from rocky_core.viewport import app_nodes, filter_non_system_nodes
 
+from .auth_interview import capture_auth_trace, run_auth_interview
+from .explorer import ExplorerConfig, LocalPhiRedactor, SafeAppExplorer
+from .profiler import profile_foreground_app
 from .registry import DEFAULT_MCP_CONFIG_PATH, register_bridge_in_mcp_config
 
 app = typer.Typer(
@@ -283,6 +286,119 @@ def cmd_serve(
         raise typer.Exit(code=2)
     server = build_single_bridge_server(slug)
     server.run(transport="stdio")
+
+
+
+
+@app.command("profile")
+def cmd_profile(
+    serial: str | None = typer.Option(None, "--serial", help="Target ADB device serial"),
+    json_out: Path | None = typer.Option(None, "--json-out", help="Optional path to save AppProfile JSON"),
+) -> None:
+    """Stage 1: Profile the connected Android device and foreground application."""
+    dev = AndroidDevice(package_name="", serial=serial)
+    profile = profile_foreground_app(dev)
+
+    table = Table(title=f"Rocky Stage 1 App Profile — {profile.app_label}")
+    table.add_column("Field", style="cyan bold")
+    table.add_column("Value", style="white")
+    table.add_row("Device", f"{profile.model} (Android {profile.android_version}, serial={profile.serial})")
+    table.add_row("Viewport & Clock", f"{profile.screen_width}x{profile.screen_height} ({profile.clock_format})")
+    table.add_row("Package", f"{profile.package_name} (v{profile.version_name or '?'})")
+    table.add_row("Activity", profile.activity or "-")
+    table.add_row("UI Stack", f"{profile.ui_stack} (density={profile.accessibility_density:.2f})")
+    table.add_row("Initial Screen", profile.initial_screen_kind)
+    table.add_row("Tablet Banner", "YES" if profile.tablet_unsupported_banner else "no")
+    table.add_row("Taskbar Packages", ", ".join(profile.taskbar_packages) or "none")
+    table.add_row("Existing Library Match", profile.existing_library_match or "none (new app)")
+    console.print(table)
+
+    for warn in profile.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warn}")
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(profile.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        console.print(f"[green]Saved AppProfile to {json_out}[/green]")
+
+
+@app.command("explore")
+def cmd_explore(
+    serial: str | None = typer.Option(None, "--serial", help="Target ADB device serial"),
+    slug: str | None = typer.Option(None, "--slug", help="App bridge slug (auto-inferred if omitted)"),
+    out_dir: Path | None = typer.Option(None, "--out", help="Output directory for app_graph.json & redacted XML"),
+    max_screens: int = typer.Option(25, "--max-screens", help="Max unique screens to explore"),
+    max_seconds: float = typer.Option(180.0, "--max-seconds", help="Max exploration time in seconds"),
+    confirm_taps: bool = typer.Option(False, "--confirm-taps", help="Paranoid mode: ask before every tap"),
+    skip_auth: bool = typer.Option(False, "--skip-auth", help="Skip Stage 2 auth interview (already signed in)"),
+    deep_link: str | None = typer.Option(None, "--deep-link", help="Optional ACTION_VIEW deep-link entry URL"),
+) -> None:
+    """Stages 1-3: Profile app, run auth interview, and execute safe read-only exploration."""
+    cfg = RockyUserConfig.load()
+    dev = AndroidDevice(package_name="", serial=serial)
+    profile = profile_foreground_app(dev)
+    dev.package_name = profile.package_name
+
+    resolved_slug = slug or profile.app_label.lower().replace(" ", "-")
+    target_dir = out_dir or (Path.cwd() / ".rocky-work" / resolved_slug)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    console.print(
+        f"[bold cyan]Profiling complete:[/bold cyan] {profile.app_label} "
+        f"({profile.package_name}, stack={profile.ui_stack}, {profile.screen_width}x{profile.screen_height})"
+    )
+    if profile.existing_library_match:
+        console.print(
+            f"[yellow]Note:[/yellow] Bridge '{profile.existing_library_match}' already exists in rocky/library/."
+        )
+
+    known_names: list[str] = []
+    for ident in cfg.identities.values():
+        if ident.display_name:
+            known_names.append(ident.display_name)
+        if ident.full_name:
+            known_names.append(ident.full_name)
+    redactor = LocalPhiRedactor(known_names=known_names)
+
+    entry_url = deep_link
+    if not skip_auth:
+        auth_spec = run_auth_interview(
+            profile,
+            slug=resolved_slug,
+            user_config=cfg,
+            entry_intent_url=deep_link,
+        )
+        auth_spec = capture_auth_trace(dev, auth_spec, redactor=redactor)
+        entry_url = auth_spec.entry_intent_url
+        (target_dir / "auth_capture.json").write_text(
+            auth_spec.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+        console.print(f"[green]Saved redacted Stage 2 auth trace to {target_dir / 'auth_capture.json'}[/green]")
+
+    confirm_cb = (lambda prompt: bool(questionary.confirm(prompt, default=True).ask())) if confirm_taps else None
+    explorer = SafeAppExplorer(
+        dev,
+        profile,
+        redactor=redactor,
+        config=ExplorerConfig(
+            max_screens=max_screens,
+            max_seconds=max_seconds,
+            confirm_taps=confirm_taps,
+            entry_intent_url=entry_url,
+        ),
+        confirm_callback=confirm_cb,
+    )
+    graph = explorer.explore(out_dir=target_dir)
+
+    wb_count = sum(len(s.write_boundaries) for s in graph.screens)
+    console.print(
+        f"[bold green]Exploration complete![/bold green] "
+        f"Discovered {len(graph.screens)} screens, {len(graph.edges)} nav edges, "
+        f"{wb_count} write boundaries (blocked safely). "
+        f"Matched patterns: {graph.matched_patterns or ['none']}."
+    )
+    console.print(f"[dim]AppGraph saved to {target_dir / 'app_graph.json'}[/dim]")
 
 
 def main() -> None:
