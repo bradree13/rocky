@@ -54,6 +54,18 @@ GENERIC_ANDROID_IDS = frozenset({
     "navigationbarbackground",
 })
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+IGNORED_HELPER_PACKAGES = frozenset({
+    "com.android.launcher3",
+    "com.google.android.apps.nexuslauncher",
+    "com.sec.android.app.launcher",
+    "com.android.systemui",
+    "com.google.android.gm",
+    "com.google.android.apps.googlevoice",
+    "com.google.android.apps.messaging",
+    "com.samsung.android.messaging",
+    "com.google.android.apps.authenticator2",
+})
+IGNORED_CLIPBOARD_LABELS = frozenset({"paste", "copy", "cut", "select all", "autofill", "more options"})
 EMAIL_SHAPE_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 OTP_DIGITS_RE = re.compile(r"^\d{4,8}$")
 
@@ -279,7 +291,8 @@ def analyze_transition(
         if tapped is None:
             continue
         if "EditText" in tapped.class_name:
-            # Handled as fill_field above (avoid redundant tap-on-EditText noise)
+            continue
+        if tapped.label.strip().lower() in IGNORED_CLIPBOARD_LABELS or tapped.short_id.lower() in GENERIC_ANDROID_IDS:
             continue
         lbl_clean = scrub.redact_text(tapped.label)
         is_profile = bool(
@@ -413,6 +426,16 @@ class PassiveWalkthroughRecorder:
                 time.sleep(self.poll_interval)
                 touches = touch_stream.drain() if touch_stream else []
                 cur_frame, cur_nodes = self._snapshot(len(frames))
+
+                # Ignore temporary switches to Gmail / Recents / Launcher / SMS apps while user grabs an OTP code
+                if (
+                    cur_frame.package_name != self.device.package_name
+                    and (
+                        cur_frame.package_name in IGNORED_HELPER_PACKAGES
+                        or "launcher" in cur_frame.package_name.lower()
+                    )
+                ):
+                    continue
 
                 sig_changed = cur_frame.signature != prev_frame.signature
                 pkg_changed = cur_frame.package_name != prev_frame.package_name

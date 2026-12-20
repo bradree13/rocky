@@ -250,7 +250,8 @@ def cmd_replay_login(
 
     recipe = LoginRecipe.load(recipe_path)
     dev = AndroidDevice(package_name=recipe.package_name, serial=report.selected_serial)
-    player = LoginPlayer(dev, recipe, user_config=cfg)
+    console.print(f"[cyan]Replaying {len(recipe.steps)} login step(s) for {recipe.app_label} ({recipe.package_name})...[/cyan]")
+    player = LoginPlayer(dev, recipe, user_config=cfg, on_progress=lambda m: console.print(f"[dim]{m}[/dim]"))
     res = asyncio.run(player.replay(auto_fetch_otp=not no_auto_otp))
 
     color = "green" if res.status in {"logged_in", "already_logged_in"} else "yellow"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from .device import AndroidDevice, UiNode
@@ -129,12 +129,18 @@ class LoginPlayer:
         user_config: RockyUserConfig | None = None,
         secret_store: SecretStore | None = None,
         otp_provider: OtpProvider | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ) -> None:
         self.device = device
         self.recipe = recipe
         self.user_config = user_config or RockyUserConfig.load()
         self.secret_store = secret_store or SecretStore()
         self.otp_provider = otp_provider
+        self.on_progress = on_progress
+
+    def _emit(self, msg: str) -> None:
+        if self.on_progress is not None:
+            self.on_progress(msg)
 
     def _build_otp_provider(self, step: LoginStep, runtime: ResolvedAppRuntime) -> OtpProvider | None:
         if self.otp_provider is not None:
@@ -267,6 +273,7 @@ class LoginPlayer:
             if step.when_screen_has and not _matches_any(step.when_screen_has, nodes, package_name=pkg):
                 continue
 
+            self._emit(f"[Step {step.step}] {step.action} ({step.note or step.otp_kind})")
             if step.action == "open_url" and step.url:
                 self.device.open_url(step.url, pkg, wait=2.2)
 
@@ -343,6 +350,7 @@ class LoginPlayer:
                         user=runtime.display_name or runtime.username,
                         recovery_hint="Call submit_verification_code(code) to complete login.",
                     )
+                self._emit(f"  Waiting for {step.otp_kind} verification code (timeout {runtime.otp_timeout_seconds}s)...")
                 try:
                     otp = await provider.wait_for_code(
                         requested_at=otp_requested_at,
