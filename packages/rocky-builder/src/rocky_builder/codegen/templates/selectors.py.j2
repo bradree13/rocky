@@ -1,0 +1,70 @@
+"""Grounded screen detection & SelectorChain registry for {{ display_name }}.
+
+Generated strictly from captured redacted XML hierarchies — zero hardcoded pixels,
+automatic Android 16 launcher taskbar filtering via rocky-core.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from rocky_core.device import UiNode
+from rocky_core.selectors import Locator, SelectorChain
+from rocky_core.viewport import app_nodes, filter_non_system_nodes
+
+PACKAGE_NAME = {{ package_name | pyrepr }}
+
+SCREEN_CHAINS: dict[str, list[SelectorChain]] = {
+{% for scr_id, sels in screen_selectors.items() %}
+    {{ scr_id | pyrepr }}: [
+{% for sel in sels %}
+        SelectorChain(
+            name={{ (scr_id ~ "_" ~ loop.index0) | pyrepr }},
+            candidates=[Locator(**{{ sel | pyrepr }})],
+        ),
+{% endfor %}
+    ],
+{% endfor %}
+}
+
+AUTHENTICATED_SHELL_CHAINS: list[SelectorChain] = [
+{% for sel in auth_shell_selectors %}
+    SelectorChain(
+        name={{ ("auth_shell_" ~ loop.index0) | pyrepr }},
+        candidates=[Locator(**{{ sel | pyrepr }})],
+    ),
+{% endfor %}
+]
+
+
+def is_in_target_app(nodes: Sequence[UiNode], current_package: str | None = None) -> bool:
+    return current_package == PACKAGE_NAME or any(n.package == PACKAGE_NAME for n in nodes)
+
+
+def is_authenticated_shell(nodes: Sequence[UiNode]) -> bool:
+    if not AUTHENTICATED_SHELL_CHAINS:
+        return bool(app_nodes(nodes, PACKAGE_NAME))
+    return any(chain.resolve(nodes, package=PACKAGE_NAME) is not None for chain in AUTHENTICATED_SHELL_CHAINS)
+
+
+def detect_screen(nodes: Sequence[UiNode], current_package: str | None = None) -> str:
+    """Identify the active screen while excluding Android 16 system/launcher taskbar nodes."""
+    if not is_in_target_app(nodes, current_package):
+        return "other_app"
+
+    non_sys = filter_non_system_nodes(nodes)
+    if not [n for n in non_sys if n.label]:
+        return "loading"
+
+    # Match most specific screens first (screens with more fingerprint selectors take priority)
+    ordered = sorted(SCREEN_CHAINS.items(), key=lambda kv: len(kv[1]), reverse=True)
+    for screen_id, chains in ordered:
+        if not chains:
+            continue
+        if all(chain.resolve(nodes, package=PACKAGE_NAME) is not None for chain in chains):
+            return screen_id
+    for screen_id, chains in ordered:
+        if any(chain.resolve(nodes, package=PACKAGE_NAME) is not None for chain in chains):
+            return screen_id
+
+    return "unknown"

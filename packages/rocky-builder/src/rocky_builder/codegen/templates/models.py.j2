@@ -1,0 +1,31 @@
+"""Pydantic v2 response models for {{ display_name }} Rocky Bridge."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class ExtractedItem(BaseModel):
+    title: str
+    subtitle: str | None = None
+    metadata: list[str] = Field(default_factory=list)
+    details: list[str] = Field(default_factory=list)
+    details_loaded: bool = False
+
+
+class ReadWorkflowResult(BaseModel):
+    status: Literal["ok", "not_logged_in", "device_locked", "error"] = "ok"
+    screen: str
+    items: list[ExtractedItem] = Field(default_factory=list)
+    total_count: int = 0
+    message: str = ""
+
+
+class WriteWorkflowResult(BaseModel):
+    status: Literal["ready_to_execute", "executed", "device_locked", "error"]
+    tool: str
+    screen: str
+    confirmed: bool = False
+    summary: str = ""

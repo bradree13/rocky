@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import questionary
@@ -24,9 +25,12 @@ from rocky_core.secrets import SecretStore
 from rocky_core.viewport import app_nodes, filter_non_system_nodes
 
 from .auth_interview import capture_auth_trace, run_auth_interview
-from .explorer import ExplorerConfig, LocalPhiRedactor, SafeAppExplorer
+from .codegen import StaticBridgeValidator, generate_bridge
+from .explorer import AppGraph, ExplorerConfig, LocalPhiRedactor, SafeAppExplorer
+from .planner import propose_features, select_features_interactive
 from .profiler import profile_foreground_app
 from .registry import DEFAULT_MCP_CONFIG_PATH, register_bridge_in_mcp_config
+from .verifier import generate_golden_tests, repair_bridge, run_offline_pytest
 
 app = typer.Typer(
     name="rocky",
@@ -399,6 +403,219 @@ def cmd_explore(
         f"Matched patterns: {graph.matched_patterns or ['none']}."
     )
     console.print(f"[dim]AppGraph saved to {target_dir / 'app_graph.json'}[/dim]")
+
+
+
+
+@app.command("new")
+def cmd_new(
+    serial: str | None = typer.Option(None, "--serial", help="Target ADB device serial"),
+    slug: str | None = typer.Option(None, "--slug", help="Bridge slug (auto-inferred from app label)"),
+    mcp_name: str | None = typer.Option(None, "--mcp-name", help="MCP server name (defaults to slug)"),
+    from_graph: Path | None = typer.Option(None, "--from-graph", help="Skip Stages 1-3 and generate from an existing app_graph.json"),
+    max_screens: int = typer.Option(25, "--max-screens", help="Max unique screens to explore"),
+    max_seconds: float = typer.Option(180.0, "--max-seconds", help="Max exploration wall-clock seconds"),
+    confirm_taps: bool = typer.Option(False, "--confirm-taps", help="Paranoid mode: approve every tap"),
+    deep_link: str | None = typer.Option(None, "--deep-link", help="Optional ACTION_VIEW deep-link URL"),
+    manifest_only: bool = typer.Option(False, "--manifest-only", help="Generate pure spec.yaml bridge (0 Python)"),
+    private: bool = typer.Option(False, "--private", help="Write bridge to ~/.config/rocky/library/ overlay"),
+    live_verify: bool = typer.Option(False, "--live-verify", help="Run live read-only smoke test + 3-iter self-repair"),
+    register: bool = typer.Option(False, "--register", help="Register generated bridge in mcp_config.json"),
+    non_interactive: bool = typer.Option(False, "--non-interactive", help="Use defaults without prompts"),
+    mcp_config: Path = typer.Option(DEFAULT_MCP_CONFIG_PATH, "--mcp-config", help="Target mcp_config.json path"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+) -> None:
+    """Stages 1-5: Connect tablet, explore app safely, select features, generate & test MCP bridge."""
+    cfg = RockyUserConfig.load(config_path)
+    known_names: list[str] = []
+    for ident in cfg.identities.values():
+        if ident.display_name:
+            known_names.append(ident.display_name)
+        if ident.full_name:
+            known_names.append(ident.full_name)
+    redactor = LocalPhiRedactor(known_names=known_names)
+
+    dev: AndroidDevice | None = None
+    auth_spec = None
+    work_dir: Path | None = None
+
+    if from_graph is not None:
+        graph = AppGraph.load(from_graph)
+        work_dir = from_graph.parent
+        resolved_slug = slug or re.sub(r"[^a-z0-9]+", "-", graph.app_label.lower()).strip("-") or "custom-app"
+        console.print(f"[cyan]Loaded AppGraph for {graph.app_label} ({len(graph.screens)} screens)[/cyan]")
+    else:
+        dev = AndroidDevice(package_name="", serial=serial)
+        profile = profile_foreground_app(dev)
+        dev.package_name = profile.package_name
+        resolved_slug = slug or re.sub(r"[^a-z0-9]+", "-", profile.app_label.lower()).strip("-") or "custom-app"
+
+        console.print(
+            f"[bold cyan]Stage 1 Profile:[/bold cyan] {profile.app_label} "
+            f"({profile.package_name}, stack={profile.ui_stack}, "
+            f"{profile.screen_width}x{profile.screen_height}, clock={profile.clock_format})"
+        )
+        if profile.existing_library_match:
+            console.print(
+                f"[yellow]Notice:[/yellow] Bridge '{profile.existing_library_match}' already exists in rocky/library/."
+            )
+
+        work_dir = Path.cwd() / ".rocky-work" / resolved_slug
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        auth_spec = run_auth_interview(
+            profile,
+            slug=resolved_slug,
+            user_config=cfg,
+            non_interactive=non_interactive,
+            entry_intent_url=deep_link,
+        )
+        auth_spec = capture_auth_trace(dev, auth_spec, redactor=redactor)
+        (work_dir / "auth_capture.json").write_text(
+            auth_spec.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        confirm_cb = (lambda prompt: bool(questionary.confirm(prompt, default=True).ask())) if confirm_taps else None
+        explorer = SafeAppExplorer(
+            dev,
+            profile,
+            redactor=redactor,
+            config=ExplorerConfig(
+                max_screens=max_screens,
+                max_seconds=max_seconds,
+                confirm_taps=confirm_taps,
+                entry_intent_url=auth_spec.entry_intent_url,
+            ),
+            confirm_callback=confirm_cb,
+        )
+        graph = explorer.explore(out_dir=work_dir)
+        console.print(
+            f"[green]Stage 3 Exploration:[/green] {len(graph.screens)} screens, "
+            f"{len(graph.edges)} edges, matched patterns={graph.matched_patterns or ['none']}"
+        )
+
+    # Stage 4: Workflow Feature Proposal & Selection
+    proposals = propose_features(graph)
+    selected = select_features_interactive(proposals, non_interactive=non_interactive)
+    if not selected:
+        err_console.print("[yellow]No features selected — aborting code generation.[/yellow]")
+        raise typer.Exit(code=1)
+
+    server_name = mcp_name or resolved_slug
+    artifact = generate_bridge(
+        slug=resolved_slug,
+        mcp_server_name=server_name,
+        graph=graph,
+        auth=auth_spec,
+        selected_tools=selected,
+        source_work_dir=work_dir,
+        private_overlay=private,
+        manifest_only=manifest_only,
+    )
+    generate_golden_tests(
+        bridge_dir=artifact.bridge_dir,
+        slug=resolved_slug,
+        package_name=graph.package_name,
+        manifest_only=manifest_only,
+    )
+
+    # Stage 5 Gate A: Static AST, Selector Grounding, Form-Factor & MCP Schema Validator
+    val_report = StaticBridgeValidator().validate_directory(artifact.bridge_dir, check_mcp_schemas=True)
+    if not val_report.passed:
+        err_console.print("[red]Static Bridge Validator failed:[/red]")
+        for v in val_report.violations:
+            err_console.print(f"  - [{v.rule}] {v.file}:{v.line} — {v.message}")
+        raise typer.Exit(code=1)
+
+    # Stage 5 Gate B: Golden-Fixture Multi-Condition pytest
+    pytest_ok, pytest_out = run_offline_pytest(artifact.bridge_dir)
+    if not pytest_ok:
+        err_console.print(f"[red]Generated golden pytest suite failed:[/red]\n{pytest_out}")
+        raise typer.Exit(code=1)
+
+    # Stage 5 Gate C: Optional Live Read-Only Smoke Test + Bounded 3-Iteration Repair
+    if live_verify and dev is not None:
+        rep = repair_bridge(
+            bridge_dir=artifact.bridge_dir,
+            device=dev,
+            redactor=redactor,
+            max_iterations=3,
+        )
+        if not rep.smoke_passed:
+            err_console.print(f"[yellow]Live smoke verification reported issues:[/yellow] {rep.remaining_errors}")
+        else:
+            console.print(f"[green]Live read-only smoke verification passed (iterations={rep.iterations_used}).[/green]")
+
+    # Bind app in ~/.config/rocky/config.yaml
+    binding = cfg.apps.get(resolved_slug, AppBindingConfig())
+    if auth_spec and auth_spec.identity_name:
+        binding.identity = auth_spec.identity_name
+    if auth_spec and auth_spec.password_secret_ref:
+        binding.password_ref = auth_spec.password_secret_ref
+    if auth_spec and auth_spec.otp_channel_name:
+        binding.otp_channel = auth_spec.otp_channel_name
+    cfg.apps[resolved_slug] = binding
+    cfg.save(config_path)
+
+    if register:
+        cfg_file, bak = register_bridge_in_mcp_config(
+            server_name=server_name,
+            slug=resolved_slug,
+            mcp_config_path=mcp_config,
+            device_serial=serial,
+        )
+        console.print(f"[green]Registered '{server_name}' in {cfg_file}[/green]" + (f" (backup: {bak})" if bak else ""))
+
+    console.print(
+        f"[bold green]Rocky Bridge forged successfully![/bold green] "
+        f"slug={resolved_slug}, dir={artifact.bridge_dir}, "
+        f"loc={artifact.total_python_loc}, tools={val_report.tools_validated}, pytest=PASS"
+    )
+    console.print(f"[dim]Run it anytime via: uv run rocky serve {resolved_slug}[/dim]")
+
+
+@app.command("repair")
+def cmd_repair(
+    slug: str = typer.Argument(..., help="Bridge slug to repair after an app update or tablet swap"),
+    serial: str | None = typer.Option(None, "--serial", help="Target ADB device serial"),
+    max_iterations: int = typer.Option(3, "--max-iterations", help="Bounded self-repair iterations (max 3)"),
+) -> None:
+    """Run live read-only smoke verification and bounded selector repair on an existing bridge."""
+    bridges = discover_bridges()
+    if slug not in bridges:
+        err_console.print(f"[red]Unknown bridge '{slug}'. Run `rocky list` to view available bridges.[/red]")
+        raise typer.Exit(code=1)
+
+    bridge = bridges[slug]
+    cfg = RockyUserConfig.load()
+    known_names = [
+        n
+        for ident in cfg.identities.values()
+        for n in (ident.display_name, ident.full_name)
+        if n
+    ]
+    dev = AndroidDevice(package_name=bridge.spec.package_name, serial=serial)
+    report = repair_bridge(
+        bridge_dir=bridge.directory,
+        device=dev,
+        redactor=LocalPhiRedactor(known_names=known_names),
+        max_iterations=min(max_iterations, 3),
+    )
+
+    for ch in report.changes_made:
+        console.print(f"[cyan]•[/cyan] {ch}")
+    if report.smoke_passed and report.pytest_passed:
+        console.print(
+            f"[bold green]Repair verified![/bold green] "
+            f"smoke=PASS, pytest=PASS (iterations={report.iterations_used})"
+        )
+    else:
+        err_console.print(
+            f"[yellow]Repair incomplete after {report.iterations_used} iteration(s):[/yellow] "
+            f"{report.remaining_errors}"
+        )
+        raise typer.Exit(code=1)
 
 
 def main() -> None:
