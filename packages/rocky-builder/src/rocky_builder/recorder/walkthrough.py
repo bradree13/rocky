@@ -39,9 +39,21 @@ SlotGuess = Literal[
 ]
 
 OTP_SCREEN_HINT_RE = re.compile(
-    r"(?:verification\s+code|security\s+code|one[- ]time|login\s+code|enter\s+(?:the\s+)?code|6[- ]digit|otp)",
+    r"(?:verification\s+code|security\s+code|one[- ]time\s+code|verify\s+code|enter\s+(?:the\s+|your\s+)?(?:6[- ]digit\s+)?code|6[- ]digit|otp)",
     re.IGNORECASE,
 )
+GENERIC_ANDROID_IDS = frozenset({
+    "action_bar_root",
+    "content",
+    "decor_content_parent",
+    "floating_popup_container",
+    "floating_toolbar_menu_item_text",
+    "insertion_handle",
+    "overflow",
+    "statusbarbackground",
+    "navigationbarbackground",
+})
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 EMAIL_SHAPE_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 OTP_DIGITS_RE = re.compile(r"^\d{4,8}$")
 
@@ -113,9 +125,10 @@ def extract_screen_fingerprint(
     locs: list[Locator] = []
     seen: set[str] = set()
     for n in anodes:
-        if n.short_id and n.short_id not in seen:
-            seen.add(n.short_id)
-            locs.append(Locator(resource_id=n.short_id))
+        sid = n.short_id
+        if sid and sid.lower() not in GENERIC_ANDROID_IDS and not UUID_RE.search(sid) and sid not in seen:
+            seen.add(sid)
+            locs.append(Locator(resource_id=sid))
             if len(locs) >= limit:
                 return locs
     for n in anodes:
@@ -154,18 +167,18 @@ def classify_input_slot(
 
     if node.password or "password" in blob or "passcode" in blob:
         return "secret.password"
-    if (
-        any(k in blob for k in ("otp", "code", "cvf", "verify", "pin", "token"))
-        or OTP_SCREEN_HINT_RE.search(screen_blob)
-        or (observed_raw_text and OTP_DIGITS_RE.match(observed_raw_text.strip()))
-    ):
-        return "otp_code"
     if "email" in blob or (observed_raw_text and EMAIL_SHAPE_RE.match(observed_raw_text.strip())):
         return "identity.email"
     if "phone" in blob or "mobile" in blob:
         return "identity.phone"
-    if any(k in blob for k in ("user", "login", "account")):
+    if any(k in blob for k in ("otp", "code", "cvf", "verify", "pin", "token")) or (
+        observed_raw_text and OTP_DIGITS_RE.match(observed_raw_text.strip())
+    ):
+        return "otp_code"
+    if any(k in blob for k in ("user", "account")):
         return "identity.username"
+    if OTP_SCREEN_HINT_RE.search(screen_blob):
+        return "otp_code"
     return "identity.username"
 
 
@@ -292,7 +305,7 @@ def analyze_transition(
 
     # 3. Fallback when screen changed without getevent touches (infer likely CTA button if obvious)
     if screen_changed and not touches and not any(a.kind in {"tap", "profile_select"} for a in actions):
-        cta_hints = ("sign in", "log in", "continue", "next", "verify", "submit", "send code", "get started")
+        cta_hints = ("use email", "use phone", "send login code", "verify code", "sign in", "log in", "continue", "next", "verify", "submit", "send code", "get started")
         for n in app_nodes(prev_nodes, prev_pkg):
             if n.clickable and any(h in n.label.lower() for h in cta_hints):
                 lbl_clean = scrub.redact_text(n.label)

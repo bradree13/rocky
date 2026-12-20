@@ -13,7 +13,7 @@ from rocky_core.secrets import SecretStore
 from rocky_core.selectors import Locator
 from rocky_core.viewport import app_nodes, sort_visual
 
-from .walkthrough import WalkthroughSession
+from .walkthrough import GENERIC_ANDROID_IDS, UUID_RE, WalkthroughSession
 
 
 @dataclass(frozen=True)
@@ -140,18 +140,26 @@ def _extract_final_shell_locators(session: WalkthroughSession, *, limit: int = 4
     nodes = sort_visual(app_nodes(parse_hierarchy(final.redacted_xml), session.package_name))
     locs: list[Locator] = []
     seen: set[str] = set()
+    # Prefer stable bottom-tab IDs first, skipping generic framework IDs and dynamic UUIDs
+    for kw_group in (("tab", "nav", "bottom"), ("home", "menu", "toolbar")):
+        for n in nodes:
+            sid = n.short_id
+            if (
+                sid
+                and sid.lower() not in GENERIC_ANDROID_IDS
+                and not UUID_RE.search(sid)
+                and sid not in seen
+                and any(k in sid.lower() for k in kw_group)
+            ):
+                seen.add(sid)
+                locs.append(Locator(resource_id=sid))
+                if len(locs) >= limit:
+                    return locs
     for n in nodes:
-        if n.short_id and n.short_id not in seen and any(
-            k in n.short_id.lower() for k in ("tab", "nav", "bottom", "home", "menu", "toolbar")
-        ):
-            seen.add(n.short_id)
-            locs.append(Locator(resource_id=n.short_id))
-            if len(locs) >= limit:
-                return locs
-    for n in nodes:
-        if n.short_id and n.short_id not in seen:
-            seen.add(n.short_id)
-            locs.append(Locator(resource_id=n.short_id))
+        sid = n.short_id
+        if sid and sid.lower() not in GENERIC_ANDROID_IDS and not UUID_RE.search(sid) and sid not in seen:
+            seen.add(sid)
+            locs.append(Locator(resource_id=sid))
             if len(locs) >= limit:
                 return locs
     for n in nodes:
@@ -200,16 +208,28 @@ def compile_login_recipe(
             slot = act.slot_guess if act.slot_guess != "unknown" else "identity.username"
             if slot == "otp_code":
                 continue
-            pending_fields.append(
-                FieldFillSpec(
-                    slot=slot,  # type: ignore[arg-type]
-                    selector_chain=list(act.target_selector_chain),
-                    is_password=(slot == "secret.password"),
+            # Coalesce repeated keystroke polls on the same input field
+            already = any(
+                f.slot == slot and (
+                    (f.selector_chain and act.target_selector_chain and f.selector_chain[0].resource_id == act.target_selector_chain[0].resource_id)
                 )
+                for f in pending_fields
             )
+            if not already:
+                pending_fields.append(
+                    FieldFillSpec(
+                        slot=slot,  # type: ignore[arg-type]
+                        selector_chain=list(act.target_selector_chain),
+                        is_password=(slot == "secret.password"),
+                    )
+                )
         elif act.kind == "tap":
             if pending_fields:
                 _flush_pending_fields(submit_chain=list(act.target_selector_chain), note=act.note)
+            elif steps and steps[-1].action == "otp_verify" and not steps[-1].submit_selector_chain:
+                steps[-1] = steps[-1].model_copy(
+                    update={"submit_selector_chain": list(act.target_selector_chain)}
+                )
             else:
                 steps.append(
                     LoginStep(
@@ -233,6 +253,9 @@ def compile_login_recipe(
             )
         elif act.kind == "otp_entry":
             _flush_pending_fields()
+            # Coalesce repeated keystroke/paste polls on the same OTP screen
+            if steps and steps[-1].action == "otp_verify":
+                continue
             steps.append(
                 LoginStep(
                     step=len(steps) + 1,
