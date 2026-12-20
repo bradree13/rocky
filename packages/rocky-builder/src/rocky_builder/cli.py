@@ -160,7 +160,7 @@ def cmd_watch_login(
     resolved_target = _resolve_target_serial(target, cfg)
 
     # Stage 0 preflight automatically!
-    report = run_adb_doctor(target=resolved_target, auto_fix=False)
+    report = run_adb_doctor(target=resolved_target, auto_fix=True)
     if not report.ok or not report.selected_serial:
         err_console.print(f"[red]Stage 0 ADB Doctor failed ({report.code}):[/red] {report.message}")
         for i, step in enumerate(report.fix_steps, start=1):
@@ -243,7 +243,7 @@ def cmd_replay_login(
     """Replay and verify a compiled login_recipe.yaml on the connected tablet."""
     cfg = RockyUserConfig.load()
     resolved_target = _resolve_target_serial(target, cfg)
-    report = run_adb_doctor(target=resolved_target)
+    report = run_adb_doctor(target=resolved_target, auto_fix=True)
     if not report.ok or not report.selected_serial:
         err_console.print(f"[red]ADB Doctor failed ({report.code}):[/red] {report.message}")
         raise typer.Exit(code=1)
