@@ -278,3 +278,105 @@ async def test_web_studio_live_phase_runner_executes_build(tmp_path: Path) -> No
 
     assert final["status"] == "succeeded", final.get("output", "")
     assert (lib_dir / "demo-studio" / "bridge.py").is_file()
+
+
+@pytest.mark.asyncio
+async def test_web_studio_native_phase2_guidance_and_phase3_interactive_review(tmp_path: Path) -> None:
+    repo_root = tmp_path / "rocky-repo"
+    (repo_root / "library").mkdir(parents=True)
+    (repo_root / ".rocky-work" / "com.test.portal" / "discovery").mkdir(parents=True)
+
+    app = create_web_app(
+        repo_root=repo_root,
+        library_dir=repo_root / "library",
+        work_root=repo_root / ".rocky-work",
+        policies_path=tmp_path / "policies.yaml",
+        config_path=tmp_path / "config.yaml",
+    )
+
+    # Phase 2 native guidance save
+    st, _, body = await _asgi_request(
+        app,
+        "PUT",
+        "/api/apps/com.test.portal/guidance",
+        json_body={
+            "app_description": "Patient care portal",
+            "desired_features": "View labs, Request refills, Send message",
+        },
+    )
+    assert st == 200
+    assert "Patient care portal" in (repo_root / ".rocky-work/com.test.portal/discovery/guidance.md").read_text(encoding="utf-8")
+
+    # Seed catalog.json from discovery
+    cat = FeatureCatalog(
+        package_name="com.test.portal",
+        mcp_name="test-portal",
+        app_label="Test Portal",
+        features=[
+            FeatureCandidate(
+                feature_id="view_labs",
+                title="View Labs",
+                description="Read lab results.",
+                bucket="tier1_read",
+                runtime_tier="tier1_safe",
+                nav_path=["Home", "Labs"],
+            ),
+            FeatureCandidate(
+                feature_id="send_message",
+                title="Send Message",
+                description="Send care message.",
+                bucket="tier2_commit",
+                runtime_tier="tier2_gated",
+                nav_path=["Home", "Messages"],
+                boundary_label="Send",
+            ),
+            FeatureCandidate(
+                feature_id="delete_account",
+                title="Delete Account",
+                description="Permanently delete account.",
+                bucket="tier2_commit",
+                runtime_tier="tier2_gated",
+                boundary_label="Delete",
+            ),
+        ],
+    )
+    cat.save(repo_root / ".rocky-work/com.test.portal/discovery/catalog.json")
+
+    # Phase 3 catalog fetch
+    st, _, body = await _asgi_request(app, "GET", "/api/apps/com.test.portal/catalog")
+    assert st == 200
+    cat_resp = json.loads(body)
+    assert cat_resp["has_catalog"] is True
+    assert len(cat_resp["features"]) == 3
+
+    # Phase 3 interactive review save with Auto-Approved + Pre-Approved limits + Forbidden
+    st, _, body = await _asgi_request(
+        app,
+        "POST",
+        "/api/apps/com.test.portal/review",
+        json_body={
+            "mcp_name": "test-portal",
+            "app_label": "Test Portal",
+            "features": [
+                {**cat_resp["features"][0], "permission_mode": "auto_approved", "include": True},
+                {
+                    **cat_resp["features"][1],
+                    "permission_mode": "require_approval_prior",
+                    "max_executions_per_day": 2,
+                    "allowed_recipients": ["Support"],
+                    "include": True,
+                },
+                {**cat_resp["features"][2], "permission_mode": "forbidden", "include": True},
+            ],
+        },
+    )
+    assert st == 200
+    rev = json.loads(body)
+    assert rev["tier1_count"] == 1
+    assert rev["tier2_count"] == 1
+    assert rev["forbidden_count"] == 1
+
+    spec_text = (repo_root / ".rocky-work/com.test.portal/mcp_spec.md").read_text(encoding="utf-8")
+    assert "view_labs" in spec_text
+    assert "send_message" in spec_text
+    assert "delete_account" in spec_text

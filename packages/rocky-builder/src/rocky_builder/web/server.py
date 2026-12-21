@@ -26,8 +26,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import threading
+
+from rocky_core.adb_doctor import run_adb_doctor
 from rocky_core.device import AndroidDevice
 from rocky_core.pool import list_connected_devices
+from rocky_core.secrets import SecretStore
 from rocky_core.library_loader import (
     LibraryIndex,
     find_repo_library_dir,
@@ -42,6 +46,11 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Stream
 from starlette.routing import Route
 
 from ..discovery.models import ApprovedFeature, DiscoveryGuidance, FeatureCatalog, FeaturePlan
+from ..recorder.patterns import LOGIN_PATTERNS, get_login_pattern
+from ..recorder.playbook_synthesizer import synthesize_login_playbook
+from ..recorder.recipe_compiler import ClarifiedSlots
+from ..recorder.walkthrough import PassiveWalkthroughRecorder
+from ..redactor import LocalPhiRedactor
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -247,6 +256,37 @@ class PhaseRunManager:
                 pass
         return True
 
+
+
+@dataclass
+class ActiveWalkthrough:
+    apk_package: str
+    mcp_name: str
+    app_label: str
+    pattern_id: str
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    status: str = "recording"  # "recording" | "synthesizing" | "completed" | "error"
+    events: list[str] = field(default_factory=list)
+    frames_count: int = 0
+    actions_count: int = 0
+    login_md_rel: str | None = None
+    synthesizer: str | None = None
+    error: str | None = None
+    _done_event: threading.Event = field(default_factory=threading.Event)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "apk_package": self.apk_package,
+            "mcp_name": self.mcp_name,
+            "pattern_id": self.pattern_id,
+            "status": self.status,
+            "events": self.events[-40:],
+            "frames_count": self.frames_count,
+            "actions_count": self.actions_count,
+            "login_md_rel": self.login_md_rel,
+            "synthesizer": self.synthesizer,
+            "error": self.error,
+        }
 
 def _resolve_safe_artifact(
     rel_path: str,
@@ -565,6 +605,7 @@ def _build_apps_overview(
             ],
         }
 
+        guidance_obj = DiscoveryGuidance.load(guidance_md) if guidance_md.is_file() else DiscoveryGuidance()
         apps_out.append(
             {
                 "apk_package": apk,
@@ -575,6 +616,13 @@ def _build_apps_overview(
                 "library_status": lib_entry.status if lib_entry else None,
                 "tier1_tool_count": lib_entry.tier1_tool_count if lib_entry else 0,
                 "tier2_tool_count": lib_entry.tier2_tool_count if lib_entry else 0,
+                "has_catalog": catalog_json.is_file(),
+                "guidance": {
+                    "app_description": guidance_obj.app_description,
+                    "desired_features": guidance_obj.desired_features,
+                },
+                "saved_username": (binding.username if binding else None) or "",
+                "has_saved_password": bool(binding and binding.password_ref),
                 "phases": [phase0, phase1, phase2, phase3, phase4],
             }
         )
@@ -598,6 +646,7 @@ def create_web_app(
     resolved_config = (config_path or DEFAULT_CONFIG_PATH).expanduser()
 
     runner = PhaseRunManager(repo_root=resolved_repo)
+    active_walkthroughs: dict[str, ActiveWalkthrough] = {}
 
     async def index_page(_request: Request) -> HTMLResponse | FileResponse:
         html_file = STATIC_DIR / "index.html"
@@ -998,11 +1047,11 @@ def create_web_app(
         elif phase == "watch-login":
             if not apk:
                 return JSONResponse({"error": "apk_package is required"}, status_code=400)
-            args = ["watch-login", apk]
+            args = ["watch-login"]
             if target:
                 args.extend(["--target", target])
             if mcp_name:
-                args.extend(["--name", mcp_name])
+                args.extend(["--slug", mcp_name])
         elif phase in ("replay-login", "replay-login-heal"):
             if not apk:
                 return JSONResponse({"error": "apk_package is required"}, status_code=400)
@@ -1136,6 +1185,400 @@ def create_web_app(
             return JSONResponse({"error": "Run is not active"}, status_code=409)
         return JSONResponse({"ok": True})
 
+
+    async def api_update_guidance(request: Request) -> JSONResponse:
+        apk = request.path_params["apk"]
+        body = await request.json()
+        app_desc = str(body.get("app_description") or "").strip()
+        goals_raw = body.get("desired_features") or []
+        if isinstance(goals_raw, str):
+            goals = [g.strip() for g in goals_raw.split(",") if g.strip()]
+        else:
+            goals = [str(g).strip() for g in goals_raw if str(g).strip()]
+        gpath = resolved_work / apk / "discovery" / "guidance.md"
+        guidance = DiscoveryGuidance(app_description=app_desc, desired_features=goals)
+        guidance.save(gpath)
+        return JSONResponse(
+            {
+                "ok": True,
+                "rel_path": str(gpath.resolve().relative_to(resolved_repo)),
+                "guidance": guidance.model_dump(),
+            }
+        )
+
+    async def api_walkthrough_start(request: Request) -> JSONResponse:
+        apk = request.path_params["apk"]
+        body = await request.json()
+        pattern_id = str(body.get("pattern") or "password").strip()
+        chosen_pattern = get_login_pattern(pattern_id)
+        if chosen_pattern is None:
+            return JSONResponse({"error": f"Unknown login pattern: {pattern_id}"}, status_code=400)
+
+        cfg = RockyUserConfig.load(resolved_config)
+        binding = cfg.apps.get(apk) or AppBindingConfig(package_name=apk)
+        mcp_name = _safe_slug(str(body.get("mcp_name") or binding.mcp_name or apk.split(".")[-1]))
+        app_label = mcp_name.replace("-", " ").title()
+        target = str(body.get("target") or "").strip()
+        if not target and cfg.devices:
+            target = next(iter(cfg.devices.values())).serial
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        otp_sender_hint = str(body.get("otp_sender_hint") or "").strip() or None
+        use_agy = not bool(body.get("no_agent", False))
+
+        # Save username & encrypted password immediately (never logged!)
+        chosen_identity = (
+            binding.identity
+            or (next(iter(cfg.identities.keys())) if cfg.identities else "default")
+        )
+        password_ref = binding.password_ref
+        if username:
+            binding.username = username
+        if password:
+            password_ref = f"vault:{apk}/{chosen_identity}"
+            SecretStore().store(password_ref, password)
+            binding.password_ref = password_ref
+        binding.package_name = apk
+        binding.mcp_name = mcp_name
+        cfg.apps[apk] = binding
+        cfg.save(resolved_config)
+
+        # ADB Doctor check
+        report = await asyncio.to_thread(run_adb_doctor, target=target or None, auto_fix=True)
+        if not report.ok or not report.selected_serial:
+            return JSONResponse(
+                {"error": f"Tablet not reachable ({report.code}): {report.message}"},
+                status_code=503,
+            )
+
+        dev = AndroidDevice(package_name=apk, serial=report.selected_serial)
+        # Launch the target app on B-Tab so the user sees it immediately
+        try:
+            await asyncio.to_thread(dev.wake_screen)
+            await asyncio.to_thread(dev.launch_app, apk, False, 1.5)
+        except Exception:
+            pass
+
+        known_names = [
+            n
+            for ident in cfg.identities.values()
+            for n in (ident.display_name, ident.full_name)
+            if n
+        ]
+        redactor = LocalPhiRedactor(known_names=known_names)
+        wdir = resolved_work / apk
+
+        def _build_clarified(observed_helper: str | None) -> ClarifiedSlots:
+            helper = observed_helper or chosen_pattern.otp_helper_package
+            return ClarifiedSlots(
+                identity_name=chosen_identity if chosen_identity in cfg.identities else None,
+                app_username=username or binding.username or None,
+                app_email=(username if "@" in username else (binding.username if binding.username and "@" in binding.username else None)),
+                password_secret_ref=password_ref if chosen_pattern.uses_password else None,
+                otp_kind="tablet_app" if helper else "none",
+                otp_helper_package=helper,
+                otp_sender_hint=otp_sender_hint,
+            )
+
+        # Instant capture for pre-authenticated / Google SSO apps
+        if not chosen_pattern.requires_login_steps:
+            wt = ActiveWalkthrough(
+                apk_package=apk,
+                mcp_name=mcp_name,
+                app_label=app_label,
+                pattern_id=chosen_pattern.pattern_id,
+                status="synthesizing",
+            )
+            active_walkthroughs[apk] = wt
+
+            def _instant() -> None:
+                try:
+                    rec = PassiveWalkthroughRecorder(
+                        dev,
+                        app_label=app_label,
+                        redactor=redactor,
+                        known_profile_names=known_names,
+                        enable_touch_stream=False,
+                        on_event=lambda m: wt.events.append(m),
+                    )
+                    session = rec.capture_authenticated_shell(login_pattern=chosen_pattern.pattern_id)
+                    wt.frames_count = len(session.frames)
+                    wt.actions_count = len(session.actions)
+                    clarified = _build_clarified(session.observed_otp_helper_package)
+                    md_path, _, synth_by = synthesize_login_playbook(
+                        session,
+                        slug=mcp_name,
+                        clarified=clarified,
+                        out_dir=wdir,
+                        redactor=redactor,
+                        pattern=chosen_pattern,
+                        use_agy=use_agy,
+                        bind_config_path=resolved_config,
+                        on_progress=lambda m: wt.events.append(m),
+                    )
+                    wt.login_md_rel = str(md_path.resolve().relative_to(resolved_repo))
+                    wt.synthesizer = synth_by
+                    wt.status = "completed"
+                except Exception as exc:
+                    wt.status = "error"
+                    wt.error = str(exc)
+                finally:
+                    wt._done_event.set()
+
+            await asyncio.to_thread(_instant)
+            return JSONResponse(wt.to_dict())
+
+        # Stop any previous active recording for this APK
+        prev = active_walkthroughs.get(apk)
+        if prev and prev.status == "recording":
+            prev.stop_event.set()
+
+        wt = ActiveWalkthrough(
+            apk_package=apk,
+            mcp_name=mcp_name,
+            app_label=app_label,
+            pattern_id=chosen_pattern.pattern_id,
+            status="recording",
+            events=[f"Opened {apk} on {report.selected_serial}. Sign in on your tablet, then click Finish."],
+        )
+        active_walkthroughs[apk] = wt
+
+        def _bg_record() -> None:
+            try:
+                rec = PassiveWalkthroughRecorder(
+                    dev,
+                    app_label=app_label,
+                    redactor=redactor,
+                    known_profile_names=known_names,
+                    enable_touch_stream=True,
+                    on_event=lambda m: wt.events.append(m),
+                )
+                session = rec.record_until_enter(stop_event=wt.stop_event)
+                session.login_pattern = chosen_pattern.pattern_id
+                wt.frames_count = len(session.frames)
+                wt.actions_count = len(session.actions)
+                wt.status = "synthesizing"
+                wt.events.append(
+                    f"Captured {wt.frames_count} screen(s) and {wt.actions_count} action(s). Synthesizing login.md..."
+                )
+                clarified = _build_clarified(session.observed_otp_helper_package)
+                md_path, _, synth_by = synthesize_login_playbook(
+                    session,
+                    slug=mcp_name,
+                    clarified=clarified,
+                    out_dir=wdir,
+                    redactor=redactor,
+                    pattern=chosen_pattern,
+                    use_agy=use_agy,
+                    bind_config_path=resolved_config,
+                    on_progress=lambda m: wt.events.append(m),
+                )
+                wt.login_md_rel = str(md_path.resolve().relative_to(resolved_repo))
+                wt.synthesizer = synth_by
+                wt.status = "completed"
+                wt.events.append(f"Saved editable playbook: {wt.login_md_rel}")
+            except Exception as exc:
+                wt.status = "error"
+                wt.error = str(exc)
+                wt.events.append(f"ERROR: {exc}")
+            finally:
+                wt._done_event.set()
+
+        threading.Thread(target=_bg_record, daemon=True).start()
+        return JSONResponse(wt.to_dict(), status_code=202)
+
+    async def api_walkthrough_status(request: Request) -> JSONResponse:
+        apk = request.path_params["apk"]
+        wt = active_walkthroughs.get(apk)
+        if wt is None:
+            return JSONResponse({"apk_package": apk, "status": "idle", "events": []})
+        return JSONResponse(wt.to_dict())
+
+    async def api_walkthrough_stop(request: Request) -> JSONResponse:
+        apk = request.path_params["apk"]
+        wt = active_walkthroughs.get(apk)
+        if wt is None:
+            return JSONResponse({"error": f"No active walkthrough recording for {apk}"}, status_code=404)
+        wt.stop_event.set()
+        # Wait up to 90s for synthesis to complete cleanly
+        await asyncio.to_thread(wt._done_event.wait, 90.0)
+        return JSONResponse(wt.to_dict())
+
+    async def api_get_catalog(request: Request) -> JSONResponse:
+        apk = request.path_params["apk"]
+        wdir = resolved_work / apk
+        cat_path = wdir / "discovery" / "catalog.json"
+        if not cat_path.is_file():
+            return JSONResponse({"apk_package": apk, "has_catalog": False, "features": []})
+
+        catalog = FeatureCatalog.load(cat_path)
+        pol_cfg = RockyPoliciesConfig.load(resolved_policies)
+        existing_spec: dict[str, ApprovedFeature] = {}
+        spec_path = wdir / "mcp_spec.md"
+        if spec_path.is_file():
+            try:
+                plan = FeaturePlan.load_markdown(spec_path)
+                for f in (*plan.tier1_features, *plan.tier2_features, *plan.forbidden_features):
+                    existing_spec[f.feature_id] = f
+                    existing_spec[f.tool_name] = f
+            except Exception:
+                pass
+
+        items: list[dict[str, Any]] = []
+        for feat in catalog.features:
+            prev = existing_spec.get(feat.feature_id)
+            app_pols = pol_cfg.apps.get(apk) or pol_cfg.apps.get(catalog.mcp_name) or {}
+            pol = app_pols.get(feat.feature_id)
+            if prev is not None:
+                mode = prev.permission_mode
+            elif pol is not None:
+                mode = pol.mode
+            else:
+                mode = "auto_approved" if feat.bucket in ("tier1_read", "tier1_stage") else "require_approval_during"
+
+            items.append(
+                {
+                    "feature_id": feat.feature_id,
+                    "tool_name": prev.tool_name if prev else feat.feature_id,
+                    "title": prev.title if prev else feat.title,
+                    "description": prev.description if prev else feat.description,
+                    "bucket": feat.bucket,
+                    "runtime_tier": feat.runtime_tier,
+                    "nav_path": feat.nav_path,
+                    "screen_ids": feat.screen_ids,
+                    "anchor_ids": feat.anchor_ids,
+                    "boundary_label": feat.boundary_label,
+                    "permission_mode": mode,
+                    "max_order_total_usd": (
+                        (prev.tier2_policy.max_order_total_usd if prev and prev.tier2_policy else None)
+                        or (pol.max_order_total_usd if pol else None)
+                    ),
+                    "max_executions_per_day": (
+                        (prev.tier2_policy.max_executions_per_day if prev and prev.tier2_policy else None)
+                        or (pol.max_executions_per_day if pol else None)
+                    ),
+                    "allowed_recipients": (
+                        (prev.tier2_policy.allowed_recipients if prev and prev.tier2_policy else None)
+                        or (pol.allowed_recipients if pol else [])
+                    ),
+                    "include": True,
+                }
+            )
+
+        return JSONResponse(
+            {
+                "apk_package": apk,
+                "mcp_name": catalog.mcp_name,
+                "app_label": catalog.app_label,
+                "has_catalog": True,
+                "features": items,
+            }
+        )
+
+    async def api_save_review(request: Request) -> JSONResponse:
+        apk = request.path_params["apk"]
+        body = await request.json()
+        features_in = body.get("features") or []
+        cfg = RockyUserConfig.load(resolved_config)
+        binding = cfg.apps.get(apk)
+        mcp_name = _safe_slug(str(body.get("mcp_name") or (binding.mcp_name if binding and binding.mcp_name else apk.split(".")[-1])))
+        app_label = str(body.get("app_label") or mcp_name.replace("-", " ").title()).strip()
+
+        wdir = resolved_work / apk
+        wdir.mkdir(parents=True, exist_ok=True)
+        guidance_path = wdir / "discovery" / "guidance.md"
+        guidance = DiscoveryGuidance.load(guidance_path) if guidance_path.is_file() else None
+
+        tier1: list[ApprovedFeature] = []
+        tier2: list[ApprovedFeature] = []
+        forbidden: list[ApprovedFeature] = []
+        skipped: list[str] = []
+        pol_cfg = RockyPoliciesConfig.load(resolved_policies)
+
+        for item in features_in:
+            fid = str(item.get("feature_id") or item.get("tool_name") or "").strip()
+            if not fid:
+                continue
+            tool_name = re.sub(r"[^a-z0-9_]+", "_", str(item.get("tool_name") or fid).lower()).strip("_") or fid
+            if not item.get("include", True):
+                skipped.append(fid)
+                continue
+
+            mode = str(item.get("permission_mode") or "require_approval_during").strip()
+            bucket = str(item.get("bucket") or "tier1_read")
+            if bucket not in ("tier1_read", "tier1_stage", "tier2_commit"):
+                bucket = "tier1_read"
+
+            max_usd = item.get("max_order_total_usd")
+            max_day = item.get("max_executions_per_day")
+            recips_raw = item.get("allowed_recipients") or []
+            if isinstance(recips_raw, str):
+                recips = [r.strip() for r in recips_raw.split(",") if r.strip()]
+            else:
+                recips = [str(r).strip() for r in recips_raw if str(r).strip()]
+
+            timing = "none"
+            if mode in ("require_approval_prior", "pre_approved_with_limits"):
+                timing = "prior"
+            elif mode in ("require_approval_during", "require_intervention"):
+                timing = "during"
+
+            pol_obj = Tier2FeaturePolicy(
+                mode=mode,  # type: ignore[arg-type]
+                approval_timing=timing,  # type: ignore[arg-type]
+                max_order_total_usd=float(max_usd) if max_usd not in (None, "") else None,
+                max_executions_per_day=int(max_day) if max_day not in (None, "") else None,
+                allowed_recipients=recips,
+            )
+            pol_cfg.set_feature_policy(package_name=apk, feature_id=tool_name, policy=pol_obj)
+
+            approved = ApprovedFeature(
+                feature_id=fid,
+                tool_name=tool_name,
+                title=str(item.get("title") or tool_name.replace("_", " ").title()),
+                description=str(item.get("description") or "").strip(),
+                bucket=bucket,  # type: ignore[arg-type]
+                runtime_tier="tier1_safe" if mode == "auto_approved" else "tier2_gated",
+                screen_ids=[str(s) for s in (item.get("screen_ids") or [])],
+                nav_path=[str(s) for s in (item.get("nav_path") or [])],
+                anchor_ids=[str(s) for s in (item.get("anchor_ids") or [])],
+                boundary_label=item.get("boundary_label") or None,
+                permission_mode=mode,  # type: ignore[arg-type]
+                approval_timing=timing,  # type: ignore[arg-type]
+                tier2_policy=pol_obj if mode != "auto_approved" else None,
+            )
+            if mode == "forbidden":
+                forbidden.append(approved)
+            elif mode == "auto_approved":
+                tier1.append(approved)
+            else:
+                tier2.append(approved)
+
+        plan = FeaturePlan(
+            package_name=apk,
+            mcp_name=mcp_name,
+            app_label=app_label,
+            tier1_features=tier1,
+            tier2_features=tier2,
+            forbidden_features=forbidden,
+            skipped_feature_ids=skipped,
+            user_guidance=guidance,
+        )
+        spec_path = wdir / "mcp_spec.md"
+        spec_path.write_text(plan.to_markdown(), encoding="utf-8")
+        pol_cfg.save(resolved_policies)
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "rel_path": str(spec_path.resolve().relative_to(resolved_repo)),
+                "tier1_count": len(tier1),
+                "tier2_count": len(tier2),
+                "forbidden_count": len(forbidden),
+                "skipped_count": len(skipped),
+            }
+        )
+
     routes = [
         Route("/", index_page, methods=["GET"]),
         Route("/api/bridges", api_bridges, methods=["GET"]),
@@ -1145,6 +1588,12 @@ def create_web_app(
         Route("/api/apps", api_apps, methods=["GET"]),
         Route("/api/apps/onboard", api_onboard_app, methods=["POST"]),
         Route("/api/apps/{apk}/generate-spec", api_generate_spec, methods=["POST"]),
+        Route("/api/apps/{apk}/guidance", api_update_guidance, methods=["PUT"]),
+        Route("/api/apps/{apk}/walkthrough/start", api_walkthrough_start, methods=["POST"]),
+        Route("/api/apps/{apk}/walkthrough/status", api_walkthrough_status, methods=["GET"]),
+        Route("/api/apps/{apk}/walkthrough/stop", api_walkthrough_stop, methods=["POST"]),
+        Route("/api/apps/{apk}/catalog", api_get_catalog, methods=["GET"]),
+        Route("/api/apps/{apk}/review", api_save_review, methods=["POST"]),
         Route("/api/device/status", api_device_status, methods=["GET"]),
         Route("/api/artifacts", api_get_artifact, methods=["GET"]),
         Route("/api/artifacts", api_put_artifact, methods=["PUT"]),

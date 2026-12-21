@@ -837,7 +837,20 @@
       activeEventSource: null,
       recentRuns: [],
       toolFilter: {},
+      walkthrough: {},       // apk -> ActiveWalkthrough dict
+      walkthroughPoller: null,
+      catalogByApk: {},      // apk -> { has_catalog, features: [...] }
+      phase1Form: {},        // apk -> { pattern, username, password, otp_sender_hint, no_agent }
     };
+
+    const LOGIN_PATTERNS = [
+      { id: 'password', label: '1. Username / Email + Password', needsUser: true, needsPass: true, needsOtp: false },
+      { id: 'email_gmail', label: '2. Email + Gmail OTP Code', needsUser: true, needsPass: false, needsOtp: true },
+      { id: 'phone_gvoice', label: '3. Phone + Google Voice SMS OTP', needsUser: false, needsPass: false, needsOtp: true },
+      { id: 'username_gvoice', label: '4. Username + Password + SMS OTP', needsUser: true, needsPass: true, needsOtp: true },
+      { id: 'pre_authenticated', label: '5. Already Signed In / Google SSO (instant)', needsUser: false, needsPass: false, needsOtp: false },
+      { id: 'custom', label: '6. Custom / Other', needsUser: true, needsPass: true, needsOtp: true },
+    ];
 
     function esc(str) {
       return String(str ?? '')
@@ -852,7 +865,7 @@
       el.textContent = msg;
       el.classList.add('show');
       clearTimeout(el._timer);
-      el._timer = setTimeout(() => el.classList.remove('show'), 4200);
+      el._timer = setTimeout(() => el.classList.remove('show'), 4500);
     }
 
     function getTargetSerial() {
@@ -867,6 +880,9 @@
       document.getElementById('view-onboard').style.display = tab === 'onboard' ? 'block' : 'none';
       document.getElementById('tab-bridges').classList.toggle('active', tab === 'bridges');
       document.getElementById('tab-onboard').classList.toggle('active', tab === 'onboard');
+      if (tab === 'onboard' && state.selectedApk) {
+        loadAppInteractiveState(state.selectedApk);
+      }
     }
 
     async function loadDeviceStatus() {
@@ -912,7 +928,24 @@
       if (!state.selectedApk && state.apps.length > 0) {
         state.selectedApk = state.apps[0].apk_package;
       }
+      if (state.selectedApk) {
+        await loadAppInteractiveState(state.selectedApk, false);
+      }
       renderApps();
+    }
+
+    async function loadAppInteractiveState(apk, shouldRender = true) {
+      try {
+        const [wtRes, catRes] = await Promise.all([
+          fetch(`/api/apps/${encodeURIComponent(apk)}/walkthrough/status`),
+          fetch(`/api/apps/${encodeURIComponent(apk)}/catalog`),
+        ]);
+        if (wtRes.ok) state.walkthrough[apk] = await wtRes.json();
+        if (catRes.ok) state.catalogByApk[apk] = await catRes.json();
+      } catch (e) {
+        console.error(e);
+      }
+      if (shouldRender) renderApps();
     }
 
     async function loadRuns() {
@@ -955,7 +988,7 @@
                   <span class="pill ${b.status === 'phase_b_ready' ? 'pill-purple' : 'pill-green'}">${esc(b.status)}</span>
                   <span class="pill pill-muted">${b.tool_count} MCP Functions</span>
                 </div>
-                <div class="muted" style="font-size:0.82rem; margin-top:0.25rem;">
+                <div class="muted" style="font-size:0.84rem; margin-top:0.25rem;">
                   Tier 1 Safe: <strong>${b.tier1_tool_count}</strong> · Tier 2 Server-Side Gated: <strong>${b.tier2_tool_count}</strong> · Forbidden: <strong>${b.forbidden_count}</strong>
                 </div>
               </div>
@@ -973,7 +1006,7 @@
             </div>
 
             <div style="margin-bottom:0.85rem;">
-              <span class="muted" style="font-size:0.78rem; font-weight:600; text-transform:uppercase;">Generated Artifacts</span>
+              <span class="muted" style="font-size:0.78rem; font-weight:700; text-transform:uppercase;">Generated Artifacts</span>
               <div class="artifact-list">
                 ${(b.artifacts || []).map(a => `
                   <button class="artifact-chip" onclick="openArtifact('${esc(a.rel_path)}')">
@@ -985,7 +1018,7 @@
             </div>
 
             <div class="tool-filter-bar">
-              <span class="muted" style="font-size:0.78rem; font-weight:600; text-transform:uppercase; margin-right:0.25rem;">Supported Functions</span>
+              <span class="muted" style="font-size:0.78rem; font-weight:700; text-transform:uppercase; margin-right:0.25rem;">Supported Functions</span>
               ${['all', 'tier1_safe', 'tier2_gated', 'approval_gate', 'core'].map(cat => `
                 <button class="btn btn-sm ${filter === cat ? 'btn-primary' : ''}" onclick="setToolFilter('${esc(b.mcp_name)}', '${cat}')">
                   ${cat === 'all' ? 'All (' + b.tools.length + ')' : cat.replace('_', ' ')}
@@ -1009,7 +1042,7 @@
                   ${t.category === 'tier1_safe' || t.category === 'tier2_gated' ? `
                     <div class="tool-policy-row">
                       <span class="muted">Server Policy:</span>
-                      <select style="padding:0.2rem 0.45rem; font-size:0.76rem;" onchange="updateToolPolicy('${esc(b.apk_package)}', '${esc(t.name)}', this.value)">
+                      <select style="padding:0.22rem 0.5rem; font-size:0.78rem;" onchange="updateToolPolicy('${esc(b.apk_package)}', '${esc(t.name)}', this.value)">
                         <option value="auto_approved" ${t.policy.mode === 'auto_approved' ? 'selected' : ''}>Auto-Approved</option>
                         <option value="require_approval_during" ${['require_approval_during','require_intervention'].includes(t.policy.mode) ? 'selected' : ''}>Require Approval (During)</option>
                         <option value="require_approval_prior" ${['require_approval_prior','pre_approved_with_limits'].includes(t.policy.mode) ? 'selected' : ''}>Pre-Approved w/ Limits</option>
@@ -1030,10 +1063,15 @@
       renderBridges();
     }
 
-    function openAppPipeline(apk) {
+    async function openAppPipeline(apk) {
       state.selectedApk = apk;
       switchTab('onboard');
-      renderApps();
+      await loadAppInteractiveState(apk);
+    }
+
+    async function selectApp(apk) {
+      state.selectedApk = apk;
+      await loadAppInteractiveState(apk);
     }
 
     function renderApps() {
@@ -1047,10 +1085,10 @@
       list.innerHTML = state.apps.map(a => `
         <div class="app-item ${a.apk_package === state.selectedApk ? 'active' : ''}" onclick="selectApp('${esc(a.apk_package)}')">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem;">
-            <strong style="font-size:0.9rem;">${esc(a.mcp_name)}</strong>
+            <strong style="font-size:0.92rem; color:var(--text-heading);">${esc(a.mcp_name)}</strong>
             ${a.has_library_bridge
-              ? `<span class="pill pill-green" style="font-size:0.68rem;">${esc(a.library_status || 'built')}</span>`
-              : '<span class="pill pill-amber" style="font-size:0.68rem;">onboarding</span>'}
+              ? `<span class="pill pill-green" style="font-size:0.7rem;">${esc(a.library_status || 'built')}</span>`
+              : '<span class="pill pill-amber" style="font-size:0.7rem;">onboarding</span>'}
           </div>
           <span class="mono muted" style="font-size:0.74rem; word-break:break-all;">${esc(a.apk_package)}</span>
         </div>
@@ -1061,24 +1099,260 @@
       renderPipeline(app);
     }
 
-    function selectApp(apk) {
-      state.selectedApk = apk;
-      renderApps();
-    }
-
     function phaseStatusPill(st) {
       if (st === 'completed') return '<span class="pill pill-green">Completed</span>';
       if (st === 'ready') return '<span class="pill pill-blue">Ready</span>';
       return '<span class="pill pill-muted">Pending</span>';
     }
 
+    function getPhase1Form(app) {
+      if (!state.phase1Form[app.apk_package]) {
+        state.phase1Form[app.apk_package] = {
+          pattern: 'password',
+          username: app.saved_username || '',
+          password: '',
+          otp_sender_hint: '',
+          no_agent: false,
+        };
+      }
+      return state.phase1Form[app.apk_package];
+    }
+
+    function renderArtifactChips(artifacts) {
+      if (!artifacts || !artifacts.length) return '';
+      return `
+        <div class="artifact-list">
+          ${artifacts.map(a => a.exists
+            ? `<button class="artifact-chip" onclick="openArtifact('${esc(a.rel_path)}')" title="${esc(a.abs_path)}">
+                 <span>${esc(a.label)}</span>
+                 ${a.editable ? '<span class="edit-tag">EDIT MD</span>' : '<span class="muted" style="font-size:0.7rem;">VIEW</span>'}
+               </button>`
+            : `<span class="artifact-chip missing" title="Not generated yet">${esc(a.label)} (not yet generated)</span>`
+          ).join('')}
+        </div>
+      `;
+    }
+
+    function renderPhase1Interactive(app, ph) {
+      const f = getPhase1Form(app);
+      const pat = LOGIN_PATTERNS.find(p => p.id === f.pattern) || LOGIN_PATTERNS[0];
+      const wt = state.walkthrough[app.apk_package] || { status: 'idle', events: [] };
+      const isRecording = wt.status === 'recording';
+      const isSynth = wt.status === 'synthesizing';
+      const hasLoginMd = ph.status === 'completed';
+
+      return `
+        <div class="phase-card ${esc(ph.status)}">
+          <div class="phase-top">
+            <div>
+              <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                <strong style="font-size:1rem; color:var(--text-heading);">${esc(ph.title)}</strong>
+                ${phaseStatusPill(ph.status)}
+                ${isRecording ? '<span class="pill pill-blue">● Recording B-Tab...</span>' : ''}
+                ${isSynth ? '<span class="pill pill-purple">Synthesizing login.md...</span>' : ''}
+              </div>
+              <p class="muted" style="margin:0.2rem 0 0; font-size:0.84rem;">
+                Choose how you sign into <strong>${esc(app.app_label)}</strong>, enter credentials (encrypted in local vault), click <strong>Start Watching B-Tab</strong>, sign in on your tablet, then click <strong>I'm Signed In — Finish</strong>.
+              </p>
+            </div>
+            <div class="phase-actions">
+              <button class="btn btn-sm" ${!hasLoginMd ? 'disabled' : ''} onclick="runPhase('${esc(app.apk_package)}', 'replay-login', { mcp_name: '${esc(app.mcp_name)}' })">Run Replay Login</button>
+              <button class="btn btn-sm" ${!hasLoginMd ? 'disabled' : ''} onclick="runPhase('${esc(app.apk_package)}', 'replay-login-heal', { mcp_name: '${esc(app.mcp_name)}' })">Auto-Heal Lockfile</button>
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:0.7rem; margin-top:0.85rem; padding:0.85rem; background:var(--surface-3); border:1px solid var(--border); border-radius:10px;">
+            <div>
+              <label style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:0.25rem;">Login Pattern</label>
+              <select style="width:100%;" ${isRecording ? 'disabled' : ''} onchange="updatePhase1Field('${esc(app.apk_package)}', 'pattern', this.value, true)">
+                ${LOGIN_PATTERNS.map(p => `<option value="${esc(p.id)}" ${p.id === f.pattern ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
+              </select>
+            </div>
+            ${pat.needsUser ? `
+              <div>
+                <label style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:0.25rem;">App Username / Email</label>
+                <input type="text" style="width:100%;" value="${esc(f.username)}" placeholder="user@example.com" ${isRecording ? 'disabled' : ''} oninput="updatePhase1Field('${esc(app.apk_package)}', 'username', this.value, false)" />
+              </div>
+            ` : ''}
+            ${pat.needsPass ? `
+              <div>
+                <label style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:0.25rem;">
+                  App Password ${app.has_saved_password ? '<span class="pill pill-green" style="font-size:0.68rem; padding:0 6px;">Saved in Vault</span>' : ''}
+                </label>
+                <input type="password" style="width:100%;" value="${esc(f.password)}" placeholder="${app.has_saved_password ? 'Leave blank to keep saved password' : 'Stored encrypted (0600)'}" ${isRecording ? 'disabled' : ''} oninput="updatePhase1Field('${esc(app.apk_package)}', 'password', this.value, false)" />
+              </div>
+            ` : ''}
+            ${pat.needsOtp ? `
+              <div>
+                <label style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:0.25rem;">OTP Sender Hint (optional)</label>
+                <input type="text" style="width:100%;" value="${esc(f.otp_sender_hint)}" placeholder="e.g. Form Health, Amazon" ${isRecording ? 'disabled' : ''} oninput="updatePhase1Field('${esc(app.apk_package)}', 'otp_sender_hint', this.value, false)" />
+              </div>
+            ` : ''}
+          </div>
+
+          <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap; margin-top:0.75rem;">
+            ${!isRecording && !isSynth ? `
+              <button class="btn btn-primary btn-sm" onclick="startWalkthrough('${esc(app.apk_package)}', '${esc(app.mcp_name)}')">
+                ${pat.id === 'pre_authenticated' ? 'Capture Signed-In Screen Now' : (hasLoginMd ? 'Re-Record Walkthrough on B-Tab' : 'Start Watching B-Tab')}
+              </button>
+            ` : ''}
+            ${isRecording ? `
+              <button class="btn btn-success btn-sm" onclick="stopWalkthrough('${esc(app.apk_package)}')">
+                ✓ I'm Signed In — Finish &amp; Synthesize login.md
+              </button>
+            ` : ''}
+            <label style="font-size:0.8rem; color:var(--text-muted); display:inline-flex; align-items:center; gap:0.3rem;">
+              <input type="checkbox" ${f.no_agent ? 'checked' : ''} onchange="updatePhase1Field('${esc(app.apk_package)}', 'no_agent', this.checked, false)" />
+              Synthesize offline (--no-agent)
+            </label>
+          </div>
+
+          ${(wt.events && wt.events.length) ? `
+            <div style="margin-top:0.7rem; padding:0.65rem 0.85rem; background:#0F172A; color:#E2E8F0; border-radius:8px; font-family:var(--mono); font-size:0.78rem; max-height:150px; overflow-y:auto;">
+              ${wt.events.map(ev => `<div>${esc(ev)}</div>`).join('')}
+            </div>
+          ` : ''}
+
+          ${renderArtifactChips(ph.artifacts)}
+        </div>
+      `;
+    }
+
+    function renderPhase2Interactive(app, ph) {
+      const desc = (app.guidance && app.guidance.app_description) || '';
+      const goals = (app.guidance && Array.isArray(app.guidance.desired_features))
+        ? app.guidance.desired_features.join(', ')
+        : '';
+      return `
+        <div class="phase-card ${esc(ph.status)}">
+          <div class="phase-top">
+            <div>
+              <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                <strong style="font-size:1rem; color:var(--text-heading);">${esc(ph.title)}</strong>
+                ${phaseStatusPill(ph.status)}
+              </div>
+              <p class="muted" style="margin:0.2rem 0 0; font-size:0.84rem;">
+                Tell Rocky what this app does and which features you care about. Rocky saves <code>discovery/guidance.md</code> and safely crawls read-only screens under the Discovery Firewall.
+              </p>
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:0.75rem; margin-top:0.85rem; padding:0.85rem; background:var(--surface-3); border:1px solid var(--border); border-radius:10px;">
+            <div>
+              <label style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:0.25rem;">What does this app do?</label>
+              <textarea id="p2-desc" rows="2" style="width:100%;" placeholder="e.g. Health care portal for viewing labs, prescriptions, claims, and messaging doctors...">${esc(desc)}</textarea>
+            </div>
+            <div>
+              <label style="display:block; font-size:0.78rem; font-weight:700; margin-bottom:0.25rem;">Desired Features (comma-separated)</label>
+              <textarea id="p2-goals" rows="2" style="width:100%;" placeholder="e.g. View prescriptions, check lab results, read claims, message care team...">${esc(goals)}</textarea>
+            </div>
+          </div>
+
+          <div class="phase-opts" style="border-top:none; padding-top:0.3rem;">
+            <button class="btn btn-primary btn-sm" onclick="saveGuidanceAndExplore('${esc(app.apk_package)}', '${esc(app.mcp_name)}', false)">
+              ${ph.status === 'completed' ? 'Save Guidance & Rerun Discovery' : 'Save Guidance & Run Discovery'}
+            </button>
+            <button class="btn btn-sm" onclick="saveGuidanceOnly('${esc(app.apk_package)}')">Save Guidance Only</button>
+            <label><input type="checkbox" id="opt-explore-login" /> Ensure login first</label>
+            <label><input type="checkbox" id="opt-explore-no-agent" /> Offline catalog (--no-agent)</label>
+          </div>
+
+          <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-top:0.65rem; padding-top:0.65rem; border-top:1px dashed var(--border);">
+            <input type="text" id="opt-explore-rescan" placeholder="Missing something? Enter feature hints to rescan (e.g. Claims, Settings, Prescriptions)..." style="flex:1; min-width:260px;" />
+            <button class="btn btn-sm" onclick="saveGuidanceAndExplore('${esc(app.apk_package)}', '${esc(app.mcp_name)}', true)">Rescan Missing Features</button>
+          </div>
+
+          ${renderArtifactChips(ph.artifacts)}
+        </div>
+      `;
+    }
+
+    function renderPhase3Interactive(app, ph) {
+      const cat = state.catalogByApk[app.apk_package] || { has_catalog: false, features: [] };
+      const features = cat.features || [];
+
+      return `
+        <div class="phase-card ${esc(ph.status)}">
+          <div class="phase-top">
+            <div>
+              <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                <strong style="font-size:1rem; color:var(--text-heading);">${esc(ph.title)}</strong>
+                ${phaseStatusPill(ph.status)}
+                ${cat.has_catalog ? `<span class="pill pill-muted">${features.length} Discovered Features</span>` : ''}
+              </div>
+              <p class="muted" style="margin:0.2rem 0 0; font-size:0.84rem;">
+                Assign permissions for every discovered feature below (Auto-Approved, Require Approval, Pre-Approved w/ Limits, or Forbidden), then generate your editable <code>mcp_spec.md</code>.
+              </p>
+            </div>
+            ${cat.has_catalog ? `
+              <div class="phase-actions">
+                <button class="btn btn-sm" onclick="addCustomFeatureRow('${esc(app.apk_package)}')">+ Add Custom Feature</button>
+                <button class="btn btn-primary btn-sm" onclick="saveFeatureReview('${esc(app.apk_package)}', '${esc(app.mcp_name)}', '${esc(app.app_label)}')">
+                  Save Permissions &amp; Generate mcp_spec.md
+                </button>
+              </div>
+            ` : ''}
+          </div>
+
+          ${!cat.has_catalog ? `
+            <div style="margin-top:0.75rem; padding:0.75rem; background:var(--surface-3); border:1px dashed var(--border-strong); border-radius:10px; font-size:0.84rem; color:var(--text-muted);">
+              Run <strong>Phase 2 — Guided Safe Discovery</strong> above first to discover features and unlock the interactive feature review table here.
+            </div>
+          ` : `
+            <div style="margin-top:0.85rem; display:flex; flex-direction:column; gap:0.55rem;">
+              ${features.map((feat, idx) => {
+                const isPrior = ['require_approval_prior', 'pre_approved_with_limits'].includes(feat.permission_mode);
+                return `
+                  <div style="padding:0.75rem 0.85rem; background:var(--surface-3); border:1px solid var(--border); border-radius:10px; opacity:${feat.include === false ? '0.5' : '1'};">
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.75rem; flex-wrap:wrap;">
+                      <div style="flex:1; min-width:240px;">
+                        <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                          <input type="checkbox" ${feat.include !== false ? 'checked' : ''} onchange="updateCatalogFeature('${esc(app.apk_package)}', ${idx}, 'include', this.checked, true)" title="Include in MCP server" />
+                          <strong style="font-size:0.9rem; color:var(--text-heading);">${esc(feat.title)}</strong>
+                          <code class="mono muted" style="font-size:0.78rem;">${esc(feat.tool_name || feat.feature_id)}</code>
+                          <span class="pill ${feat.bucket === 'tier2_commit' ? 'pill-amber' : 'pill-green'}" style="font-size:0.7rem;">
+                            ${feat.bucket === 'tier2_commit' ? 'Tier 2 Commit' : 'Tier 1 Safe'}
+                          </span>
+                          ${feat.boundary_label ? `<span class="pill pill-red" style="font-size:0.7rem;">Boundary: ${esc(feat.boundary_label)}</span>` : ''}
+                        </div>
+                        <div class="muted" style="font-size:0.81rem; margin-top:0.2rem;">${esc(feat.description)}</div>
+                        ${(feat.nav_path && feat.nav_path.length) ? `<div class="mono muted" style="font-size:0.73rem; margin-top:0.15rem;">Path: ${esc(feat.nav_path.join(' → '))}</div>` : ''}
+                      </div>
+                      <div style="display:flex; flex-direction:column; gap:0.35rem; align-items:flex-end;">
+                        <select style="font-size:0.8rem; padding:0.32rem 0.55rem;" onchange="updateCatalogFeature('${esc(app.apk_package)}', ${idx}, 'permission_mode', this.value, true)">
+                          <option value="auto_approved" ${feat.permission_mode === 'auto_approved' ? 'selected' : ''}>Auto-Approved (Agent Autonomous)</option>
+                          <option value="require_approval_during" ${['require_approval_during','require_intervention'].includes(feat.permission_mode) ? 'selected' : ''}>Require Human Approval (During)</option>
+                          <option value="require_approval_prior" ${isPrior ? 'selected' : ''}>Pre-Approved With Limits</option>
+                          <option value="forbidden" ${feat.permission_mode === 'forbidden' ? 'selected' : ''}>Forbidden (Never Expose)</option>
+                        </select>
+                        ${isPrior ? `
+                          <div style="display:flex; gap:0.35rem; flex-wrap:wrap; justify-content:flex-end;">
+                            <input type="number" step="0.01" placeholder="Max $" value="${esc(feat.max_order_total_usd ?? '')}" style="width:82px; padding:0.25rem 0.45rem; font-size:0.76rem;" oninput="updateCatalogFeature('${esc(app.apk_package)}', ${idx}, 'max_order_total_usd', this.value, false)" />
+                            <input type="number" placeholder="Max/day" value="${esc(feat.max_executions_per_day ?? '')}" style="width:82px; padding:0.25rem 0.45rem; font-size:0.76rem;" oninput="updateCatalogFeature('${esc(app.apk_package)}', ${idx}, 'max_executions_per_day', this.value, false)" />
+                            <input type="text" placeholder="Allowed recipients (csv)" value="${esc((feat.allowed_recipients || []).join(', '))}" style="width:170px; padding:0.25rem 0.45rem; font-size:0.76rem;" oninput="updateCatalogFeature('${esc(app.apk_package)}', ${idx}, 'allowed_recipients', this.value.split(',').map(s=>s.trim()).filter(Boolean), false)" />
+                          </div>
+                        ` : ''}
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `}
+
+          ${renderArtifactChips(ph.artifacts)}
+        </div>
+      `;
+    }
+
     function renderPipeline(app) {
       const container = document.getElementById('phase-pipeline');
+      const [ph0, ph1, ph2, ph3, ph4] = app.phases;
       container.innerHTML = `
         <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
           <div>
             <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
-              <h2 style="margin:0; font-size:1.2rem;">${esc(app.app_label)}</h2>
+              <h2 style="margin:0; font-size:1.25rem; color:var(--text-heading);">${esc(app.app_label)}</h2>
               <span class="pill pill-blue mono">${esc(app.apk_package)}</span>
               <span class="pill pill-muted">MCP: ${esc(app.mcp_name)}</span>
             </div>
@@ -1089,72 +1363,237 @@
             : ''}
         </div>
 
-        ${app.phases.map(ph => `
-          <div class="phase-card ${esc(ph.status)}">
-            <div class="phase-top">
-              <div>
-                <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
-                  <strong style="font-size:0.98rem;">${esc(ph.title)}</strong>
-                  ${phaseStatusPill(ph.status)}
-                </div>
-                <p class="muted" style="margin:0.25rem 0 0; font-size:0.83rem;">${esc(ph.description)}</p>
+        <!-- PHASE 0 -->
+        <div class="phase-card ${esc(ph0.status)}">
+          <div class="phase-top">
+            <div>
+              <div style="display:flex; align-items:center; gap:0.55rem;">
+                <strong style="font-size:1rem; color:var(--text-heading);">${esc(ph0.title)}</strong>
+                ${phaseStatusPill(ph0.status)}
               </div>
-              <div class="phase-actions">
-                ${ph.actions.map(act => {
-                  const isPrimary = ['watch-login', 'explore', 'generate-spec', 'build', 'doctor'].includes(act.id);
-                  if (act.id === 'generate-spec') {
-                    return `<button class="btn btn-sm ${isPrimary ? 'btn-primary' : ''}" ${act.disabled ? 'disabled' : ''} onclick="generateSpec('${esc(app.apk_package)}')">${esc(act.label)}</button>`;
-                  }
-                  return `<button class="btn btn-sm ${isPrimary ? 'btn-primary' : ''}" ${act.disabled ? 'disabled' : ''} onclick="triggerPhaseAction('${esc(app.apk_package)}', '${esc(app.mcp_name)}', '${esc(act.id)}')">${esc(act.label)}</button>`;
-                }).join('')}
-              </div>
+              <p class="muted" style="margin:0.2rem 0 0; font-size:0.84rem;">${esc(ph0.description)}</p>
             </div>
-
-            ${ph.artifacts.length ? `
-              <div class="artifact-list">
-                ${ph.artifacts.map(a => a.exists
-                  ? `<button class="artifact-chip" onclick="openArtifact('${esc(a.rel_path)}')" title="${esc(a.abs_path)}">
-                       <span>${esc(a.label)}</span>
-                       ${a.editable ? '<span class="edit-tag">EDIT MD</span>' : '<span class="muted" style="font-size:0.7rem;">VIEW</span>'}
-                     </button>`
-                  : `<span class="artifact-chip missing" title="Not generated yet">${esc(a.label)} (not yet generated)</span>`
-                ).join('')}
-              </div>
-            ` : ''}
-
-            ${ph.id === 'explore' ? `
-              <div class="phase-opts">
-                <label><input type="checkbox" id="opt-explore-login" /> Ensure login first</label>
-                <label><input type="checkbox" id="opt-explore-no-agent" /> Offline catalog (--no-agent)</label>
-                <input type="text" id="opt-explore-rescan" placeholder="Optional rescan hints (comma-separated)..." style="width:280px; padding:0.28rem 0.5rem; font-size:0.78rem;" />
-              </div>
-            ` : ''}
-
-            ${ph.id === 'build' ? `
-              <div class="phase-opts">
-                <label><input type="checkbox" id="opt-build-refine" /> Antigravity parser refine (--refine)</label>
-                <label><input type="checkbox" id="opt-build-tier1" /> Tier 1 only (--tier1-only)</label>
-                <label><input type="checkbox" id="opt-build-no-agent" checked /> Deterministic fast build (--no-agent)</label>
-              </div>
-            ` : ''}
+            <div class="phase-actions">
+              <button class="btn btn-primary btn-sm" onclick="runPhase('${esc(app.apk_package)}', 'doctor')">Run ADB Doctor</button>
+            </div>
           </div>
-        `).join('')}
+        </div>
+
+        <!-- PHASE 1 (Native Web Walkthrough Recorder) -->
+        ${renderPhase1Interactive(app, ph1)}
+
+        <!-- PHASE 2 (Native Web Guided Discovery + Rescan) -->
+        ${renderPhase2Interactive(app, ph2)}
+
+        <!-- PHASE 3 (Native Web Interactive Feature Review) -->
+        ${renderPhase3Interactive(app, ph3)}
+
+        <!-- PHASE 4 (Build, Validate, Smoke, Repair) -->
+        <div class="phase-card ${esc(ph4.status)}">
+          <div class="phase-top">
+            <div>
+              <div style="display:flex; align-items:center; gap:0.55rem;">
+                <strong style="font-size:1rem; color:var(--text-heading);">${esc(ph4.title)}</strong>
+                ${phaseStatusPill(ph4.status)}
+              </div>
+              <p class="muted" style="margin:0.2rem 0 0; font-size:0.84rem;">${esc(ph4.description)}</p>
+            </div>
+            <div class="phase-actions">
+              <button class="btn btn-primary btn-sm" ${ph3.status !== 'completed' ? 'disabled' : ''} onclick="triggerBuild('${esc(app.apk_package)}', '${esc(app.mcp_name)}', false)">
+                ${ph4.status === 'completed' ? 'Rebuild MCP Server' : 'Build MCP Server'}
+              </button>
+              <button class="btn btn-sm" ${ph3.status !== 'completed' ? 'disabled' : ''} onclick="triggerBuild('${esc(app.apk_package)}', '${esc(app.mcp_name)}', true)">
+                Build + Live Smoke
+              </button>
+              <button class="btn btn-sm" ${ph4.status !== 'completed' ? 'disabled' : ''} onclick="runPhase('${esc(app.apk_package)}', 'repair', { mcp_name: '${esc(app.mcp_name)}', no_agent: true })">
+                Validate &amp; Repair
+              </button>
+            </div>
+          </div>
+          <div class="phase-opts">
+            <label><input type="checkbox" id="opt-build-refine" /> Antigravity parser refine (--refine)</label>
+            <label><input type="checkbox" id="opt-build-tier1" /> Tier 1 only (--tier1-only)</label>
+            <label><input type="checkbox" id="opt-build-no-agent" checked /> Deterministic fast build (--no-agent)</label>
+          </div>
+          ${renderArtifactChips(ph4.artifacts)}
+        </div>
       `;
     }
 
-    function triggerPhaseAction(apk, mcpName, actionId) {
-      const options = { mcp_name: mcpName };
-      if (actionId === 'explore') {
-        options.ensure_login = !!document.getElementById('opt-explore-login')?.checked;
-        options.no_agent = !!document.getElementById('opt-explore-no-agent')?.checked;
-        const rescan = document.getElementById('opt-explore-rescan')?.value.trim();
-        if (rescan) options.rescan = rescan;
-      } else if (actionId === 'build' || actionId === 'build-smoke') {
-        options.refine = !!document.getElementById('opt-build-refine')?.checked;
-        options.tier1_only = !!document.getElementById('opt-build-tier1')?.checked;
-        options.no_agent = !!document.getElementById('opt-build-no-agent')?.checked;
+    /* Phase 1 Native Handlers */
+    function updatePhase1Field(apk, key, val, rerender) {
+      const app = state.apps.find(a => a.apk_package === apk);
+      if (!app) return;
+      const f = getPhase1Form(app);
+      f[key] = val;
+      if (rerender) renderPipeline(app);
+    }
+
+    async function startWalkthrough(apk, mcpName) {
+      const app = state.apps.find(a => a.apk_package === apk);
+      const f = app ? getPhase1Form(app) : { pattern: 'password' };
+      const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/walkthrough/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mcp_name: mcpName,
+          pattern: f.pattern,
+          target: getTargetSerial(),
+          username: f.username || '',
+          password: f.password || '',
+          otp_sender_hint: f.otp_sender_hint || '',
+          no_agent: !!f.no_agent,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Could not start walkthrough recorder');
+        return;
       }
-      runPhase(apk, actionId, options);
+      f.password = ''; // clear plaintext from browser memory immediately
+      state.walkthrough[apk] = data;
+      if (data.status === 'completed') {
+        showToast('Captured signed-in screen and generated login.md!');
+        await refreshAll();
+        return;
+      }
+      if (app) renderPipeline(app);
+      startWalkthroughPolling(apk);
+    }
+
+    function startWalkthroughPolling(apk) {
+      clearInterval(state.walkthroughPoller);
+      state.walkthroughPoller = setInterval(async () => {
+        const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/walkthrough/status`);
+        if (!res.ok) return;
+        const wt = await res.json();
+        state.walkthrough[apk] = wt;
+        const app = state.apps.find(a => a.apk_package === apk);
+        if (app && state.selectedApk === apk) renderPipeline(app);
+        if (wt.status !== 'recording' && wt.status !== 'synthesizing') {
+          clearInterval(state.walkthroughPoller);
+          state.walkthroughPoller = null;
+          await refreshAll();
+        }
+      }, 1000);
+    }
+
+    async function stopWalkthrough(apk) {
+      showToast('Finishing recording and synthesizing login.md...');
+      const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/walkthrough/stop`, { method: 'POST' });
+      const data = await res.json();
+      state.walkthrough[apk] = data;
+      clearInterval(state.walkthroughPoller);
+      state.walkthroughPoller = null;
+      await refreshAll();
+      if (data.status === 'completed' && data.login_md_rel) {
+        showToast(`Synthesized ${data.login_md_rel} (${data.frames_count} screens, ${data.actions_count} actions)!`);
+      } else if (data.error) {
+        showToast(`Walkthrough error: ${data.error}`);
+      }
+    }
+
+    /* Phase 2 Native Handlers */
+    async function saveGuidanceOnly(apk) {
+      const desc = document.getElementById('p2-desc')?.value || '';
+      const goals = document.getElementById('p2-goals')?.value || '';
+      const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/guidance`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_description: desc, desired_features: goals }),
+      });
+      if (res.ok) {
+        showToast('Saved discovery/guidance.md.');
+        await loadApps();
+        return true;
+      }
+      showToast('Failed to save guidance.md');
+      return false;
+    }
+
+    async function saveGuidanceAndExplore(apk, mcpName, isRescan) {
+      await saveGuidanceOnly(apk);
+      const options = {
+        mcp_name: mcpName,
+        ensure_login: !!document.getElementById('opt-explore-login')?.checked,
+        no_agent: !!document.getElementById('opt-explore-no-agent')?.checked,
+      };
+      if (isRescan) {
+        const hints = document.getElementById('opt-explore-rescan')?.value.trim();
+        if (!hints) {
+          showToast('Enter at least one missing feature hint before rescanning.');
+          return;
+        }
+        options.rescan = hints;
+      }
+      await runPhase(apk, 'explore', options);
+    }
+
+    /* Phase 3 Native Handlers */
+    function updateCatalogFeature(apk, idx, key, val, rerender) {
+      const cat = state.catalogByApk[apk];
+      if (!cat || !cat.features[idx]) return;
+      cat.features[idx][key] = val;
+      if (rerender) {
+        const app = state.apps.find(a => a.apk_package === apk);
+        if (app) renderPipeline(app);
+      }
+    }
+
+    function addCustomFeatureRow(apk) {
+      const name = prompt('Enter custom tool name (snake_case, e.g. list_claims):');
+      if (!name) return;
+      const clean = name.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+      const desc = prompt('Short description of what this tool should do:') || `Custom tool ${clean}`;
+      const cat = state.catalogByApk[apk] || { has_catalog: true, features: [] };
+      cat.has_catalog = true;
+      cat.features.push({
+        feature_id: clean,
+        tool_name: clean,
+        title: clean.replace(/_/g, ' ').replace(/\w/g, c => c.toUpperCase()),
+        description: desc,
+        bucket: 'tier1_read',
+        runtime_tier: 'tier1_safe',
+        nav_path: ['Home'],
+        screen_ids: [],
+        anchor_ids: [],
+        permission_mode: 'auto_approved',
+        include: true,
+      });
+      state.catalogByApk[apk] = cat;
+      const app = state.apps.find(a => a.apk_package === apk);
+      if (app) renderPipeline(app);
+    }
+
+    async function saveFeatureReview(apk, mcpName, appLabel) {
+      const cat = state.catalogByApk[apk];
+      if (!cat) return;
+      const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mcp_name: mcpName,
+          app_label: appLabel,
+          features: cat.features,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Failed to save review');
+        return;
+      }
+      await refreshAll();
+      showToast(`Saved mcp_spec.md & policies.yaml (${data.tier1_count} Auto-Approved, ${data.tier2_count} Gated, ${data.forbidden_count} Forbidden).`);
+    }
+
+    /* Phase 4 Handler */
+    function triggerBuild(apk, mcpName, withSmoke) {
+      runPhase(apk, withSmoke ? 'build-smoke' : 'build', {
+        mcp_name: mcpName,
+        refine: !!document.getElementById('opt-build-refine')?.checked,
+        tier1_only: !!document.getElementById('opt-build-tier1')?.checked,
+        no_agent: !!document.getElementById('opt-build-no-agent')?.checked,
+      });
     }
 
     async function runPhase(apk, phase, options = {}) {
@@ -1185,11 +1624,12 @@
         state.activeEventSource = null;
       }
       state.activeRunId = runSummary.run_id;
-      const drawer = document.getElementById('terminal-drawer');
-      drawer.classList.remove('collapsed');
+      document.getElementById('terminal-drawer').classList.remove('collapsed');
 
       const out = document.getElementById('terminal-output');
-      out.textContent = `$ ${runSummary.command}\n\n`;
+      out.textContent = `$ ${runSummary.command}
+
+`;
       setRunBadge('running', runSummary.command);
 
       const es = new EventSource(`/api/runs/${encodeURIComponent(runSummary.run_id)}/stream`);
@@ -1234,7 +1674,9 @@
       state.activeRunId = rid;
       document.getElementById('terminal-drawer').classList.remove('collapsed');
       const out = document.getElementById('terminal-output');
-      out.textContent = `$ ${data.command}\n\n${data.output || ''}`;
+      out.textContent = `$ ${data.command}
+
+${data.output || ''}`;
       out.scrollTop = out.scrollHeight;
       setRunBadge(data.status, data.command);
       if (data.status === 'running') attachRunStream(data);
@@ -1243,7 +1685,8 @@
     async function sendTerminalInput() {
       if (!state.activeRunId) return;
       const inp = document.getElementById('terminal-stdin');
-      const text = inp.value + '\n';
+      const text = inp.value + '
+';
       inp.value = '';
       await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/input`, {
         method: 'POST',
@@ -1257,7 +1700,8 @@
       await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/input`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: '\n' }),
+        body: JSON.stringify({ text: '
+' }),
       });
     }
 
@@ -1331,18 +1775,6 @@
       switchTab('onboard');
       await loadApps();
       showToast(`Onboarded ${data.mcp_name} (${data.apk_package}) — guidance.md created.`);
-    }
-
-    async function generateSpec(apk) {
-      const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/generate-spec`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || 'Failed to generate mcp_spec.md');
-        return;
-      }
-      await loadApps();
-      showToast(`Generated mcp_spec.md (${data.tier1_count} Tier 1, ${data.tier2_count} Tier 2). Opening editor...`);
-      openArtifact(data.rel_path);
     }
 
     /* Policy & Antigravity Sync */
