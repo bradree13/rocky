@@ -364,3 +364,67 @@ def test_rocky_tablet_driver_fetch_otp_uses_otp_code_and_records_trace(tmp_path:
     events = load_driver_trace(trace_path)
     assert [e.action for e in events] == ["otp_verify", "verified_shell"]
     assert events[0].submit_selector_chain[0].resource_id == "login-verify-code-btn"
+
+
+def test_password_pattern_prompts_and_saves_both_username_and_password(tmp_path: Path) -> None:
+    from rocky_builder.recorder import LOGIN_PATTERNS, prompt_observed_slots
+    from rocky_core.profiles import IdentityConfig, RockyUserConfig
+    from rocky_core.secrets import LocalEncryptedVault, SecretStore
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg = RockyUserConfig(identities={"brad": IdentityConfig(display_name="Brad", username="brad@default.com", email="brad@default.com")})
+    cfg.save(cfg_path)
+
+    vault = LocalEncryptedVault(vault_path=tmp_path / "secrets.enc", key_path=tmp_path / ".vault.key")
+    store = SecretStore(vault=vault)
+
+    session = WalkthroughSession(
+        app_label="PortalApp",
+        package_name="com.example.portal",
+        frames=[
+            RecordedFrame(index=0, timestamp=1.0, package_name="com.example.portal", activity=".Main", redacted_xml=FORM_HOME_XML),
+        ],
+        login_pattern="password",
+    )
+
+    fake_text = MagicMock()
+    fake_text.ask.return_value = "custom_portal_user@work.com"
+    fake_pw = MagicMock()
+    fake_pw.ask.return_value = "SuperSecret!123"
+
+    with (
+        patch("rocky_builder.recorder.recipe_compiler.questionary.text", return_value=fake_text) as mock_text,
+        patch("rocky_builder.recorder.recipe_compiler.questionary.password", return_value=fake_pw) as mock_pw,
+    ):
+        clarified = prompt_observed_slots(
+            session,
+            slug="portalapp",
+            user_config=cfg,
+            secret_store=store,
+            non_interactive=False,
+            pattern=LOGIN_PATTERNS["password"],
+        )
+
+    mock_text.assert_called_once()
+    mock_pw.assert_called_once()
+    assert clarified.app_username == "custom_portal_user@work.com"
+    assert clarified.app_email == "custom_portal_user@work.com"
+    assert clarified.password_secret_ref == "vault:portalapp/brad"
+    assert store.resolve("vault:portalapp/brad") == "SuperSecret!123"
+
+    # Synthesize playbook and verify config.yaml persisted BOTH username/email and password_ref (zero raw password!)
+    md_path, md_text, _ = synthesize_login_playbook(
+        session,
+        slug="portalapp",
+        clarified=clarified,
+        out_dir=tmp_path / "portalapp",
+        pattern=LOGIN_PATTERNS["password"],
+        use_agy=False,
+        bind_config_path=cfg_path,
+    )
+    assert "SuperSecret!123" not in md_text
+    assert "SuperSecret!123" not in cfg_path.read_text(encoding="utf-8")
+    reloaded = RockyUserConfig.load(cfg_path)
+    assert reloaded.apps["portalapp"].username == "custom_portal_user@work.com"
+    assert reloaded.apps["portalapp"].email == "custom_portal_user@work.com"
+    assert reloaded.apps["portalapp"].password_ref == "vault:portalapp/brad"

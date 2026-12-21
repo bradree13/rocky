@@ -21,6 +21,8 @@ from .walkthrough import GENERIC_ANDROID_IDS, UUID_RE, WalkthroughSession
 @dataclass(frozen=True)
 class ClarifiedSlots:
     identity_name: str | None = None
+    app_username: str | None = None
+    app_email: str | None = None
     password_secret_ref: str | None = None
     otp_kind: OtpKind = "none"
     otp_channel_name: str | None = None
@@ -82,13 +84,42 @@ def prompt_observed_slots(
             if picked and not picked.startswith("(none"):
                 chosen_identity = picked.split(" ", 1)[0]
 
+    app_username: str | None = None
+    app_email: str | None = None
+    ask_username = (
+        (pattern is not None and pattern.pattern_id in {"password", "username_gvoice"})
+        or "secret.password" in slots
+    )
+    if ask_username and not non_interactive:
+        existing_app = cfg.apps.get(slug)
+        ident_obj = cfg.identities.get(chosen_identity) if chosen_identity else None
+        default_user = (
+            (existing_app.username if existing_app and existing_app.username else None)
+            or (existing_app.email if existing_app and existing_app.email else None)
+            or (ident_obj.username if ident_obj and ident_obj.username else None)
+            or (ident_obj.email if ident_obj and ident_obj.email else None)
+            or ""
+        )
+        entered_user = questionary.text(
+            f"Enter username (or email) for {session.app_label}:",
+            default=default_user,
+        ).ask()
+        if entered_user and entered_user.strip():
+            app_username = entered_user.strip()
+            if "@" in app_username:
+                app_email = app_username
+
     password_ref: str | None = None
     if "secret.password" in slots:
         password_ref = f"vault:{slug}/{chosen_identity or 'default'}"
-        if not non_interactive and not secrets.resolve(password_ref):
-            pw = questionary.password(
-                f"I saw a password field (masked during recording). Enter password once to store encrypted at {password_ref} (blank to skip):"
-            ).ask()
+        if not non_interactive:
+            already_saved = bool(secrets.resolve(password_ref))
+            pw_prompt = (
+                f"Enter password for {session.app_label} to store encrypted at {password_ref} (blank to keep existing):"
+                if already_saved
+                else f"Enter password for {session.app_label} to store encrypted at {password_ref}:"
+            )
+            pw = questionary.password(pw_prompt).ask()
             if pw:
                 secrets.store(password_ref, pw)
 
@@ -181,6 +212,8 @@ def prompt_observed_slots(
 
     return ClarifiedSlots(
         identity_name=chosen_identity,
+        app_username=app_username,
+        app_email=app_email,
         password_secret_ref=password_ref,
         otp_kind=otp_kind,
         otp_channel_name=chosen_otp_channel,
@@ -358,6 +391,10 @@ def compile_login_recipe(
         binding = cfg.apps.get(slug, AppBindingConfig())
         if clarified.identity_name:
             binding.identity = clarified.identity_name
+        if clarified.app_username:
+            binding.username = clarified.app_username
+        if clarified.app_email:
+            binding.email = clarified.app_email
         if clarified.password_secret_ref:
             binding.password_ref = clarified.password_secret_ref
         if clarified.otp_channel_name:
