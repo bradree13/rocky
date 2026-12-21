@@ -30,6 +30,7 @@ rocky-builder = { workspace = true }
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests", "library"]
+addopts = "--import-mode=importlib"
 pythonpath = ["."]
 
 [tool.ruff]

@@ -24,6 +24,12 @@ except ImportError:  # pragma: no cover - mcp v1 fallback
     from mcp.server.fastmcp import MCPServer as MCPServer
 from mcp.types import CallToolResult, TextContent
 
+from .approval import (
+    ApprovalEngine,
+    ApprovalError,
+    compute_screen_digest,
+    extract_order_total_usd,
+)
 from .device import AndroidDevice, DeviceError, UiNode
 from .lock import DeviceLock, DeviceLockTimeoutError
 from .models import ActionableError, DeviceStatus
@@ -135,8 +141,38 @@ class RockyMcpApp:
         self.tool_prefix = tool_prefix
         self.mcp = mcp_instance or MCPServer(name=name, instructions=instructions)
 
+        self.approval_engine: ApprovalEngine | None = None
+
         if register_base_tools:
             self._register_base_tools()
+
+    def register_approval_tools(self, approval_engine: ApprovalEngine) -> None:
+        """Attach a server-side Tier 2 ApprovalEngine and expose approve/cancel/list MCP tools."""
+        self.approval_engine = approval_engine
+
+        @self.write_tool(name=self._prefixed("approve_pending_action"), require_confirm=False)
+        def approve_pending_action(approval_id: str) -> dict[str, Any]:
+            """Commit a previously staged Tier 2 action after explicit human confirmation."""
+            nodes = self.device.dump_nodes()
+            digest = compute_screen_digest(nodes, self.device.package_name)
+            total = extract_order_total_usd(nodes, self.device.package_name)
+            return approval_engine.approve_and_commit(
+                approval_id,
+                current_screen_digest=digest,
+                current_order_total_usd=total,
+                require_screen_match=True,
+            )
+
+        @self.read_tool(name=self._prefixed("cancel_pending_action"), acquire_lock=False)
+        def cancel_pending_action(approval_id: str) -> dict[str, Any]:
+            """Cancel a staged Tier 2 action so its approval token can never be committed."""
+            return approval_engine.cancel_pending(approval_id)
+
+        @self.read_tool(name=self._prefixed("list_pending_approvals"), acquire_lock=False)
+        def list_pending_approvals() -> dict[str, Any]:
+            """List active, unexpired Tier 2 actions awaiting human approval."""
+            pending = approval_engine.list_pending()
+            return {"count": len(pending), "pending": pending}
 
     def _prefixed(self, tool_name: str) -> str:
         return f"{self.tool_prefix}{tool_name}" if self.tool_prefix else tool_name
@@ -280,6 +316,12 @@ class RockyMcpApp:
                         error_code="SESSION_EXPIRED",
                         message=str(exc),
                         recovery_hint="Call login() to re-authenticate before retrying this tool.",
+                    )
+                except ApprovalError as exc:
+                    return error_tool_result(
+                        error_code=exc.error_code,
+                        message=str(exc),
+                        recovery_hint=exc.recovery_hint,
                     )
                 except DeviceError as exc:
                     return error_tool_result(

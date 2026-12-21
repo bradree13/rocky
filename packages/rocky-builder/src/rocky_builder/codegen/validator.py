@@ -182,6 +182,20 @@ class StaticBridgeValidator:
                 tm = getattr(mcp_app.mcp, "_tool_manager", None)
                 if tm is not None and hasattr(tm, "_tools"):
                     tools_dict = dict(tm._tools)
+                has_tier2_file = (bridge_dir / "flows" / "tier2_gated.py").is_file()
+                if has_tier2_file:
+                    bridge_src = (bridge_dir / "bridge.py").read_text(encoding="utf-8")
+                    if "ApprovalEngine" not in bridge_src or "approve_pending_action" not in tools_dict:
+                        issues.append(
+                            ValidationIssue(
+                                code="TIER2_GATE_MISSING",
+                                file="bridge.py",
+                                message=(
+                                    "Tier 2 bridge MUST enforce rocky_core.approval.ApprovalEngine and "
+                                    "expose approve_pending_action server-side."
+                                ),
+                            )
+                        )
                 for tname, tobj in tools_dict.items():
                     registered_tools.append(tname)
                     if tname in forbidden_ids:

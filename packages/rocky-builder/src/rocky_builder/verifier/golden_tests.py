@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ..discovery.models import FeaturePlan
 
 
-def render_golden_test_py(plan: FeaturePlan) -> str:
+def render_golden_test_py(plan: FeaturePlan, *, include_tier2: bool = True) -> str:
     first_tool = plan.tier1_features[0].tool_name if plan.tier1_features else ""
+    first_tier2 = (
+        plan.tier2_features[0].tool_name if (include_tier2 and plan.tier2_features) else ""
+    )
+    first_tier2_boundary = (
+        (plan.tier2_features[0].boundary_label or "Confirm")
+        if (include_tier2 and plan.tier2_features)
+        else ""
+    )
     return f'''"""Auto-generated Multi-Condition Golden Tests for {plan.app_label} (`{plan.package_name}`).
 
 Verifies:
@@ -40,6 +49,8 @@ PACKAGE_NAME = {plan.package_name!r}
 MCP_NAME = {plan.mcp_name!r}
 FORBIDDEN_IDS = frozenset({sorted([f.feature_id for f in plan.forbidden_features])!r})
 FIRST_TIER1_TOOL = {first_tool!r}
+FIRST_TIER2_TOOL = {first_tier2!r}
+FIRST_TIER2_BOUNDARY = {first_tier2_boundary!r}
 
 
 def _make_mock_device(xml_text: str) -> MagicMock:
@@ -139,12 +150,91 @@ async def test_runtime_policy_blocks_dynamically_forbidden_tool(tmp_path: Path) 
     tool = tm._tools[FIRST_TIER1_TOOL]
     res = await tool.fn()
     assert getattr(res, "isError", False) or getattr(res, "is_error", False)
+
+
+@pytest.mark.asyncio
+async def test_tier2_server_side_gate_stages_approves_blocks_replay_and_drift(tmp_path: Path) -> None:
+    if not FIRST_TIER2_TOOL:
+        pytest.skip("No Tier 2 tools configured.")
+    mod = load_bridge_module(BRIDGE_DIR)
+    pol_path = tmp_path / "policies.yaml"
+    ledger_path = tmp_path / "ledger.json"
+
+    boundary_xml = (
+        "<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation='0'>"
+        f'<node index="0" text="Order Total: $62.40" resource-id="{{PACKAGE_NAME}}:id/total" '
+        f'class="android.widget.TextView" package="{{PACKAGE_NAME}}" content-desc="" '
+        f'clickable="false" enabled="true" password="false" bounds="[40,200][760,260]" />'
+        f'<node index="1" text="{{FIRST_TIER2_BOUNDARY}}" resource-id="{{PACKAGE_NAME}}:id/commit_btn" '
+        f'class="android.widget.Button" package="{{PACKAGE_NAME}}" content-desc="{{FIRST_TIER2_BOUNDARY}}" '
+        f'clickable="true" enabled="true" password="false" bounds="[40,900][760,980]" />'
+        "</hierarchy>"
+    )
+    dev = _make_mock_device(boundary_xml)
+    app = mod.create_bridge_app(device=dev, policies_path=pol_path, ledger_path=ledger_path)
+    tools = dict(getattr(app.mcp, "_tool_manager")._tools)
+    assert "approve_pending_action" in tools
+    assert "cancel_pending_action" in tools
+    assert "list_pending_approvals" in tools
+
+    # 1. Fail-closed default MUST stage and NEVER tap the commit boundary button
+    staged = await tools[FIRST_TIER2_TOOL].fn()
+    assert isinstance(staged, dict)
+    assert staged["status"] == "awaiting_user_approval"
+    assert staged["approval_id"].startswith("apr_")
+
+    # 2. Screen drift before approval MUST fail with is_error=True
+    drifted_xml = boundary_xml.replace("$62.40", "$99.99")
+    dev.dump_nodes.side_effect = lambda: parse_hierarchy(drifted_xml)
+    drift_res = await tools["approve_pending_action"].fn(approval_id=staged["approval_id"])
+    assert getattr(drift_res, "isError", False) or getattr(drift_res, "is_error", False)
+
+    # 3. Restore matching screen -> approve succeeds ONCE
+    dev.dump_nodes.side_effect = lambda: parse_hierarchy(boundary_xml)
+    committed = await tools["approve_pending_action"].fn(approval_id=staged["approval_id"])
+    assert isinstance(committed, dict)
+    assert committed["status"] == "executed"
+
+    # 4. Replay with same single-use approval_id MUST fail
+    replay = await tools["approve_pending_action"].fn(approval_id=staged["approval_id"])
+    assert getattr(replay, "isError", False) or getattr(replay, "is_error", False)
+
+    # 5. Pre-approval over-limit MUST escalate; under-limit MUST execute
+    pols = RockyPoliciesConfig()
+    pols.set_feature_policy(
+        package_name=PACKAGE_NAME,
+        feature_id=FIRST_TIER2_TOOL,
+        policy=Tier2FeaturePolicy(
+            mode="pre_approved_with_limits",
+            approval_timing="prior",
+            max_order_total_usd=35.00,
+            max_executions_per_day=5,
+            require_intervention_if_exceeded=True,
+        ),
+    )
+    pols.save(pol_path)
+    over = await tools[FIRST_TIER2_TOOL].fn()
+    assert isinstance(over, dict) and over["status"] == "awaiting_user_approval"
+
+    cheap_xml = boundary_xml.replace("$62.40", "$18.00")
+    dev.dump_nodes.side_effect = lambda: parse_hierarchy(cheap_xml)
+    under = await tools[FIRST_TIER2_TOOL].fn()
+    assert isinstance(under, dict) and under["status"] == "executed"
 '''
 
 
-def write_golden_test_suite(*, bridge_dir: Path, plan: FeaturePlan) -> Path:
+def write_golden_test_suite(
+    *,
+    bridge_dir: Path,
+    plan: FeaturePlan,
+    include_tier2: bool = True,
+) -> Path:
     tests_dir = bridge_dir / "tests"
     tests_dir.mkdir(parents=True, exist_ok=True)
-    test_file = tests_dir / "test_bridge_golden.py"
-    test_file.write_text(render_golden_test_py(plan), encoding="utf-8")
+    safe_slug = re.sub(r"[^a-z0-9_]+", "_", plan.mcp_name.lower()).strip("_") or "bridge"
+    legacy_file = tests_dir / "test_bridge_golden.py"
+    if legacy_file.is_file():
+        legacy_file.unlink()
+    test_file = tests_dir / f"test_{safe_slug}_golden.py"
+    test_file.write_text(render_golden_test_py(plan, include_tier2=include_tier2), encoding="utf-8")
     return test_file

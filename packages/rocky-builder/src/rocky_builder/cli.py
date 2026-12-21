@@ -34,7 +34,7 @@ from rocky_core.library_loader import (
     load_bridge_module,
     resolve_bridge_dir,
 )
-from rocky_core.policies import DEFAULT_POLICIES_PATH
+from rocky_core.policies import DEFAULT_POLICIES_PATH, RockyPoliciesConfig, Tier2FeaturePolicy
 
 from .codegen import StaticBridgeValidator, scaffold_tier1_bridge
 from .verifier import run_bounded_repair, run_live_smoke_test
@@ -55,6 +55,9 @@ app = typer.Typer(
     help="Rocky Bridge v2.2 — Markdown Playbook & Antigravity Android App-to-MCP Builder.",
     no_args_is_help=True,
 )
+policy_app = typer.Typer(help="Inspect and configure ~/.config/rocky/policies.yaml server-side Tier 2 rules.")
+app.add_typer(policy_app, name="policy")
+
 driver_app = typer.Typer(
     name="driver",
     help="Secret-safe atomic Android tablet driver invoked by Antigravity during live replay & healing.",
@@ -197,6 +200,7 @@ def cmd_watch_login(
         help="General login pattern (password|email_gmail|phone_gvoice|username_gvoice|pre_authenticated|custom)",
     ),
     no_agent: bool = typer.Option(False, "--no-agent", help="Synthesize login.md offline without Antigravity"),
+    tier1_only: bool = typer.Option(False, "--tier1-only", help="Phase A only: skip Tier 2 gated tools"),
     model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
 ) -> None:
@@ -978,6 +982,7 @@ def cmd_build(
         help="Path to mcp_spec.md, .rocky-work/<apk>, APK package name, or MCP server name",
     ),
     library_dir: Path | None = typer.Option(None, "--library-dir", help="Target Rocky library/ directory"),
+    tier1_only: bool = typer.Option(False, "--tier1-only", help="Phase A only: skip Tier 2 gated tools"),
     refine: bool = typer.Option(False, "--refine", help="Use Antigravity to refine domain-specific parsers in tier1_safe.py"),
     no_agent: bool = typer.Option(False, "--no-agent", help="Disable Antigravity refinement and auto-repair"),
     smoke: bool = typer.Option(False, "--smoke", help="Also run live read-only smoke test on the connected tablet"),
@@ -985,7 +990,7 @@ def cmd_build(
     model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
 ) -> None:
-    """Stage 4 (Build Phase A): Generate, validate, test, and register a Tier 1 Safe MCP server from mcp_spec.md."""
+    """Stage 4 (Build Phase A+B): Generate, validate, test, and register a Tier 1 + Tier 2 Gated MCP server from mcp_spec.md."""
     cfg = RockyUserConfig.load(config_path)
     try:
         spec_md = _resolve_spec_md_path(app_ref, cfg)
@@ -994,11 +999,13 @@ def cmd_build(
         raise typer.Exit(code=1)
 
     target_lib = library_dir or find_repo_library_dir()
-    console.print(f"[cyan]Building Tier 1 MCP bridge from[/cyan] {spec_md} -> [bold]{target_lib}[/bold]")
+    phase_txt = "Tier 1 (Phase A)" if tier1_only else "Tier 1 + Tier 2 Gated (Phase B)"
+    console.print(f"[cyan]Building {phase_txt} MCP bridge from[/cyan] {spec_md} -> [bold]{target_lib}[/bold]")
 
     scaffold_res = scaffold_tier1_bridge(
         spec_md,
         library_dir=target_lib,
+        include_tier2=not tier1_only,
         use_agy_refine=(refine and not no_agent),
         model=model,
         on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
@@ -1006,7 +1013,7 @@ def cmd_build(
     console.print(
         f"[green]Scaffolded[/green] `{scaffold_res.mcp_name}` ({scaffold_res.apk_package}) -> "
         f"{scaffold_res.bridge_dir} "
-        f"(tier1_tools={len(scaffold_res.tier1_tools)}, forbidden_excluded={len(scaffold_res.skipped_forbidden)}, "
+        f"(tier1_tools={len(scaffold_res.tier1_tools)}, tier2_gated={len(scaffold_res.tier2_tools)}, forbidden_excluded={len(scaffold_res.skipped_forbidden)}, "
         f"fixtures={scaffold_res.fixtures_copied}, loc={scaffold_res.total_python_loc})"
     )
 
@@ -1056,9 +1063,33 @@ def cmd_build(
 @app.command("list")
 def cmd_list(
     library_dir: Path | None = typer.Option(None, "--library-dir", help="Optional Rocky library/ directory"),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON (including policies) for Gotabot UI"),
 ) -> None:
     """List all registered MCP bridges in the Rocky Bridge library catalog."""
     entries = list_library_bridges(library_dir=library_dir)
+    if as_json:
+        pol_cfg = RockyPoliciesConfig.load()
+        repo_lib = (library_dir or find_repo_library_dir()).resolve()
+        out = {
+            "library_dir": str(repo_lib),
+            "default_tier2_mode": pol_cfg.default_tier2_mode,
+            "bridges": [
+                {
+                    **e.model_dump(exclude_none=True),
+                    "policies": {
+                        fid: fpol.model_dump(exclude_none=True)
+                        for fid, fpol in (
+                            pol_cfg.apps.get(e.apk_package)
+                            or pol_cfg.apps.get(e.mcp_name)
+                            or {}
+                        ).items()
+                    },
+                }
+                for e in entries
+            ],
+        }
+        print(json.dumps(out, indent=2))
+        return
     if not entries:
         console.print("[yellow]No MCP bridges registered yet. Run `uv run rocky build <mcp_spec.md>` first.[/yellow]")
         return
@@ -1066,7 +1097,7 @@ def cmd_list(
     table.add_column("MCP Server", style="cyan bold", no_wrap=True)
     table.add_column("APK Package", style="white")
     table.add_column("Tier 1 Tools", justify="right")
-    table.add_column("Tier 2 Planned", justify="right")
+    table.add_column("Tier 2 Gated", justify="right")
     table.add_column("Forbidden", justify="right")
     table.add_column("Status", style="green")
     for e in entries:
@@ -1175,3 +1206,124 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+@policy_app.command("show")
+def cmd_policy_show(
+    package_or_app: str | None = typer.Argument(None, help="Optional APK package or MCP name filter"),
+    policies_path: Path = typer.Option(DEFAULT_POLICIES_PATH, "--policies", help="Path to policies.yaml"),
+) -> None:
+    """Show local server-side Tier 2 approval and pre-approval policies."""
+    cfg = RockyPoliciesConfig.load(policies_path)
+    console.print(f"[cyan]Policies file:[/cyan] {policies_path} (default_tier2_mode={cfg.default_tier2_mode})")
+    table = Table(title="Rocky Server-Side Feature Policies")
+    table.add_column("APK Package", style="cyan")
+    table.add_column("Feature", style="white bold")
+    table.add_column("Mode", style="green")
+    table.add_column("Limits")
+    rows = 0
+    for pkg, feats in sorted(cfg.apps.items()):
+        if package_or_app and package_or_app.lower() not in pkg.lower():
+            continue
+        for fid, pol in sorted(feats.items()):
+            limits: list[str] = []
+            if pol.max_order_total_usd is not None:
+                limits.append(f"max_usd=${pol.max_order_total_usd:.2f}")
+            if pol.max_executions_per_day is not None:
+                limits.append(f"max_day={pol.max_executions_per_day}")
+            if pol.allowed_recipients:
+                limits.append(f"recipients={len(pol.allowed_recipients)}")
+            table.add_row(pkg, fid, pol.mode, ", ".join(limits) or "-")
+            rows += 1
+    if rows == 0:
+        console.print("[yellow]No app policies configured yet (fail-closed default applies).[/yellow]")
+    else:
+        console.print(table)
+
+
+@policy_app.command("set")
+def cmd_policy_set(
+    apk_package: str = typer.Argument(..., help="Canonical Android APK package name (e.g. co.formhealth)"),
+    feature_id: str = typer.Argument(..., help="Feature / tool name (e.g. request_medication_refill)"),
+    mode: str = typer.Option(
+        "require_approval_during",
+        "--mode",
+        help="auto_approved | require_approval_during | require_approval_prior | forbidden",
+    ),
+    max_usd: float | None = typer.Option(None, "--max-usd", help="Optional max_order_total_usd limit"),
+    max_per_day: int | None = typer.Option(None, "--max-per-day", help="Optional max_executions_per_day limit"),
+    allow_recipient: list[str] = typer.Option([], "--allow-recipient", help="Repeatable pre-approved recipient"),
+    policies_path: Path = typer.Option(DEFAULT_POLICIES_PATH, "--policies", help="Path to policies.yaml"),
+) -> None:
+    """Set or update a server-side policy rule in ~/.config/rocky/policies.yaml."""
+    timing = "none"
+    if mode in ("require_approval_prior", "pre_approved_with_limits"):
+        timing = "prior"
+    elif mode in ("require_approval_during", "require_intervention"):
+        timing = "during"
+    cfg = RockyPoliciesConfig.load(policies_path)
+    cfg.set_feature_policy(
+        package_name=apk_package,
+        feature_id=feature_id,
+        policy=Tier2FeaturePolicy(
+            mode=mode,  # type: ignore[arg-type]
+            approval_timing=timing,  # type: ignore[arg-type]
+            max_order_total_usd=max_usd,
+            max_executions_per_day=max_per_day,
+            allowed_recipients=list(allow_recipient),
+        ),
+    )
+    saved = cfg.save(policies_path)
+    console.print(f"[green]Updated policy[/green] {apk_package}.{feature_id} -> {mode} in {saved}")
+
+
+@app.command("export-gotabot")
+def cmd_export_gotabot(
+    library_dir: Path | None = typer.Option(None, "--library-dir", help="Optional Rocky library/ directory"),
+    target: str | None = typer.Option(None, "--target", help="Optional default ADB serial (e.g. 192.168.1.251:5555)"),
+    apply: bool = typer.Option(False, "--apply", help="Merge exported MCP servers into target mcp_config.json"),
+    mcp_config_path: Path = typer.Option(
+        Path.home() / ".gemini" / "config" / "mcp_config.json",
+        "--mcp-config",
+        help="Target Gotabot/Antigravity mcp_config.json path when using --apply",
+    ),
+) -> None:
+    """Export registered Rocky Bridge MCP servers as Gotabot/Antigravity mcp_config.json entries."""
+    repo_lib = (library_dir or find_repo_library_dir()).resolve()
+    repo_root = repo_lib.parent
+    entries = list_library_bridges(library_dir=repo_lib)
+    if not entries:
+        console.print("[yellow]No registered Rocky bridges found.[/yellow]")
+        raise typer.Exit(code=1)
+
+    servers: dict[str, dict] = {}
+    for e in entries:
+        args = ["--directory", str(repo_root), "run", "rocky", "serve", e.mcp_name]
+        if target:
+            args.extend(["--target", target])
+        servers[e.mcp_name] = {
+            "command": "uv",
+            "args": args,
+        }
+
+    payload = {"mcpServers": servers}
+    if not apply:
+        console.print(json.dumps(payload, indent=2))
+        return
+
+    existing: dict = {}
+    if mcp_config_path.is_file():
+        try:
+            existing = json.loads(mcp_config_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            existing = {}
+    mcp_servers = existing.setdefault("mcpServers", {})
+    if not isinstance(mcp_servers, dict):
+        mcp_servers = {}
+        existing["mcpServers"] = mcp_servers
+    mcp_servers.update(servers)
+    mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
+    mcp_config_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    console.print(
+        f"[bold green]Synced {len(servers)} Rocky Bridge MCP server(s)[/bold green] into {mcp_config_path}"
+    )

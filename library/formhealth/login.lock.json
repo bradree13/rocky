@@ -1,0 +1,205 @@
+{
+  "schema_version": "2.2",
+  "playbook_sha256": "101a5787825ef9f4362c20c49875ab880216c54aa3ccafb55f4015858352acd1",
+  "verified_at": "2026-12-21T01:37:25.207586+00:00",
+  "verified_by": "antigravity",
+  "recipe": {
+    "schema_version": "2.2",
+    "slug": "formhealth",
+    "app_label": "Formhealth",
+    "package_name": "co.formhealth",
+    "identity_name": "default",
+    "otp_helper_package": "com.google.android.gm",
+    "authenticated_shell": [
+      {
+        "resource_id": "tab-home",
+        "clickable_only": false,
+        "clickable_ancestor": false
+      },
+      {
+        "resource_id": "tab-food-log",
+        "clickable_only": false,
+        "clickable_ancestor": false
+      },
+      {
+        "resource_id": "tab-support",
+        "clickable_only": false,
+        "clickable_ancestor": false
+      },
+      {
+        "resource_id": "tab-vitals",
+        "clickable_only": false,
+        "clickable_ancestor": false
+      }
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "when_screen_has": [
+          {
+            "resource_id": "login-phone-input",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "resource_id": "login-send-code-btn",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "resource_id": "login-use-email-link",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "text": "Form Health",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          }
+        ],
+        "action": "tap",
+        "selector_chain": [
+          {
+            "resource_id": "login-use-email-link",
+            "clickable_only": true,
+            "clickable_ancestor": false
+          },
+          {
+            "text": "Use Email Instead",
+            "clickable_only": true,
+            "clickable_ancestor": false
+          }
+        ],
+        "fields": [],
+        "submit_selector_chain": [],
+        "otp_kind": "none",
+        "note": "Tapped 'Use Email Instead'"
+      },
+      {
+        "step": 2,
+        "when_screen_has": [
+          {
+            "resource_id": "login-email-input",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "resource_id": "login-send-code-btn",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "resource_id": "login-use-phone-link",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "text": "Form Health",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          }
+        ],
+        "action": "fill_and_submit",
+        "selector_chain": [],
+        "fields": [
+          {
+            "slot": "identity.email",
+            "selector_chain": [
+              {
+                "resource_id": "login-email-input",
+                "clickable_only": false,
+                "clickable_ancestor": false
+              },
+              {
+                "content_desc": "Email address",
+                "clickable_only": false,
+                "clickable_ancestor": false
+              },
+              {
+                "class_name": "EditText",
+                "clickable_only": false,
+                "clickable_ancestor": false
+              }
+            ],
+            "is_password": false
+          }
+        ],
+        "submit_selector_chain": [
+          {
+            "resource_id": "login-send-code-btn",
+            "clickable_only": true,
+            "clickable_ancestor": false
+          },
+          {
+            "content_desc": "Send Login Code",
+            "clickable_only": true,
+            "clickable_ancestor": false
+          }
+        ],
+        "otp_kind": "none",
+        "note": "Tapped 'Send Login Code'"
+      },
+      {
+        "step": 3,
+        "when_screen_has": [
+          {
+            "resource_id": "login-code-input",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "resource_id": "login-verify-code-btn",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "resource_id": "login-go-back-link",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "text": "Form Health",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          }
+        ],
+        "action": "otp_verify",
+        "selector_chain": [
+          {
+            "resource_id": "login-code-input",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "content_desc": "One-time code",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          },
+          {
+            "class_name": "EditText",
+            "clickable_only": false,
+            "clickable_ancestor": false
+          }
+        ],
+        "fields": [],
+        "submit_selector_chain": [
+          {
+            "resource_id": "login-verify-code-btn",
+            "clickable_only": true,
+            "clickable_ancestor": false
+          },
+          {
+            "content_desc": "Verify Code",
+            "clickable_only": true,
+            "clickable_ancestor": false
+          }
+        ],
+        "otp_kind": "tablet_app",
+        "otp_helper_package": "com.google.android.gm",
+        "otp_sender_hint": "Form Health Notifications",
+        "note": "Fetched OTP via tablet_app:com.google.android.gm and entered into field"
+      }
+    ],
+    "reference_fixtures": []
+  }
+}

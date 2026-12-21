@@ -21,7 +21,7 @@ import pprint
 import re
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rocky_core.antigravity import find_agy_binary, run_agy_prompt
@@ -42,6 +42,8 @@ class BuildScaffoldResult:
     skipped_forbidden: list[str]
     fixtures_copied: int
     total_python_loc: int
+    tier2_tools: list[str] = field(default_factory=list)
+    phase: str = "phase_a_ready"
     refined_by_agent: bool = False
 
 
@@ -67,7 +69,7 @@ def _build_selectors_py(plan: FeaturePlan, graph: AppGraph | None) -> str:
             }
 
     feature_anchors: dict[str, dict] = {}
-    for feat in plan.tier1_features:
+    for feat in (*plan.tier1_features, *plan.tier2_features):
         nav_steps = [step for step in feat.nav_path if step and step.lower() != "home"]
         feature_anchors[_safe_py_ident(feat.tool_name)] = {
             "nav_path": nav_steps,
@@ -347,7 +349,111 @@ def navigate_to_feature(
 '''
 
 
-def _build_bridge_py(plan: FeaturePlan) -> str:
+
+def _build_tier2_flows_py(plan: FeaturePlan) -> str:
+    """Generate Phase B — Tier 2 Human-Gated / Pre-Approved Prepare & Commit flows."""
+    fn_blocks: list[str] = []
+    for feat in plan.tier2_features:
+        fn_name = _safe_py_ident(feat.tool_name)
+        doc = (feat.description or feat.title).replace('"""', "'")
+        fn_blocks.append(
+            f'''
+def prepare_{fn_name}(
+    device: AndroidDevice,
+    *,
+    payload: str = "",
+    recipient: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Prepare {doc} — navigates up to and strictly stops BEFORE the final commit button."""
+    meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
+    nodes = navigate_to_feature(
+        device,
+        nav_path=meta.get("nav_path", []),
+        anchor_ids=meta.get("anchor_ids", []),
+    )
+    text_to_enter = payload or note
+    filled_field = False
+    if text_to_enter:
+        for n in app_nodes(nodes, PACKAGE_NAME):
+            if "EditText" in (n.class_name or "") and not n.password and n.enabled:
+                device.tap_node(n, pause=0.4)
+                device.type_text(text_to_enter)
+                nodes = device.dump_nodes()
+                filled_field = True
+                break
+    boundary = meta.get("boundary_label") or ""
+    boundary_visible = False
+    if boundary:
+        chain = make_nav_chain(boundary, meta.get("anchor_ids", []))
+        boundary_visible = chain.resolve(nodes, package=PACKAGE_NAME) is not None
+    digest = compute_screen_digest(nodes, PACKAGE_NAME)
+    live_total = extract_order_total_usd(nodes, PACKAGE_NAME)
+    return {{
+        "screen_digest": digest,
+        "order_total_usd": live_total,
+        "recipient": recipient or None,
+        "preview": {{
+            "feature": {fn_name!r},
+            "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+            "boundary_label": boundary or None,
+            "boundary_visible": boundary_visible,
+            "filled_field": filled_field,
+            "payload_preview": text_to_enter[:160] if text_to_enter else "",
+            "recipient": recipient or None,
+            "order_total_usd": live_total,
+            "visible_items": extract_visible_records(nodes, limit=15),
+        }},
+    }}
+
+
+def commit_{fn_name}(
+    device: AndroidDevice,
+    pending: PendingApproval,
+) -> dict[str, Any]:
+    """Commit {doc} ONLY after server-side ApprovalEngine verification."""
+    meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
+    nodes = device.dump_nodes()
+    boundary = pending.boundary_label or meta.get("boundary_label") or ""
+    tapped_label = ""
+    if boundary:
+        chain = make_nav_chain(boundary, meta.get("anchor_ids", []))
+        btn = chain.resolve(nodes, package=PACKAGE_NAME)
+        if btn is not None:
+            device.tap_node(btn, pause=1.5)
+            tapped_label = boundary
+            nodes = device.dump_nodes()
+    return {{
+        "status": "executed",
+        "feature": {fn_name!r},
+        "boundary_tapped": tapped_label or None,
+        "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+        "confirmation_items": extract_visible_records(nodes, limit=12),
+    }}
+'''
+        )
+
+    return f'''"""Phase B — Tier 2 Human-Gated / Pre-Approved Flows for {plan.app_label} (`{plan.package_name}`).
+
+Every Tier 2 workflow is strictly split into:
+  1. `prepare_*`: navigates up to (and NEVER taps) the final commitment button, returning live preview + SHA-256 screen digest.
+  2. `commit_*`: invoked ONLY by server-side `ApprovalEngine` after human confirmation or verified pre-approval limits.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rocky_core.approval import PendingApproval, compute_screen_digest, extract_order_total_usd
+from rocky_core.device import AndroidDevice
+from rocky_core.viewport import app_nodes
+
+from ..selectors import FEATURE_SELECTORS, PACKAGE_NAME, detect_screen, make_nav_chain
+from .tier1_safe import extract_visible_records, navigate_to_feature
+{"".join(fn_blocks)}
+'''
+
+def _build_bridge_py(plan: FeaturePlan, *, include_tier2: bool = True) -> str:
     """Generate thin, policy-enforcing `bridge.py` built on `RockyMcpApp`."""
     tier1_imports = ",\n    ".join(_safe_py_ident(f.tool_name) for f in plan.tier1_features)
     registrations: list[str] = []
@@ -411,15 +517,78 @@ def _build_bridge_py(plan: FeaturePlan) -> str:
 '''
                 )
 
-    import_block = (
-        f"from .flows.tier1_safe import (\n    {tier1_imports},\n)"
-        if tier1_imports
-        else "# No Tier 1 tools configured"
+    has_tier2 = bool(include_tier2 and plan.tier2_features)
+    tier2_registrations: list[str] = []
+    tier2_import_names: list[str] = []
+    if has_tier2:
+        for feat in plan.tier2_features:
+            fn_name = _safe_py_ident(feat.tool_name)
+            tier2_import_names.extend([f"prepare_{fn_name}", f"commit_{fn_name}"])
+            doc = (feat.description or feat.title).replace('"""', "'")
+            boundary_literal = repr(feat.boundary_label)
+            summary_literal = repr(feat.title)
+            tier2_registrations.append(
+                f'''
+    @app.write_tool(name=app._prefixed({fn_name!r}), require_confirm=False)
+    def tool_{fn_name}(
+        payload: str = "",
+        recipient: str = "",
+        note: str = "",
+        max_expected_total_usd: float | None = None,
+    ) -> Any:
+        """{doc} (Tier 2 server-side gated: stages preview & requires approval unless pre-approved within limits.)"""
+        denied = _enforce_policy({fn_name!r})
+        if denied is not None:
+            return denied
+        return approval_engine.execute_or_stage(
+            feature_id={fn_name!r},
+            tool_name={fn_name!r},
+            action_summary={summary_literal},
+            boundary_label={boundary_literal},
+            arguments={{
+                "payload": payload,
+                "recipient": recipient,
+                "note": note,
+                "max_expected_total_usd": max_expected_total_usd,
+            }},
+            order_total_usd=max_expected_total_usd,
+            recipient=recipient or None,
+            prepare_fn=lambda: prepare_{fn_name}(
+                dev,
+                payload=payload,
+                recipient=recipient,
+                note=note,
+            ),
+            commit_fn=lambda pending: commit_{fn_name}(dev, pending),
+        )
+'''
+            )
+
+    import_lines: list[str] = []
+    if tier1_imports:
+        import_lines.append(f"from .flows.tier1_safe import (\n    {tier1_imports},\n)")
+    if tier2_import_names:
+        joined_t2 = ",\n    ".join(tier2_import_names)
+        import_lines.append(f"from .flows.tier2_gated import (\n    {joined_t2},\n)")
+    import_block = "\n".join(import_lines) if import_lines else "# No Tier 1/Tier 2 tools configured"
+    approval_import = "from rocky_core.approval import ApprovalEngine" if has_tier2 else ""
+    approval_setup = (
+        '''    approval_engine = ApprovalEngine(
+        package_name=PACKAGE_NAME,
+        mcp_name=MCP_NAME,
+        policies_path=pol_path,
+        ledger_path=ledger_path,
     )
+    app.register_approval_tools(approval_engine)'''
+        if has_tier2
+        else "    del ledger_path"
+    )
+    phase_label = "Phase B: Tier 1 Safe + Tier 2 Server-Side Gated" if has_tier2 else "Phase A: Tier 1 Safe Autonomous"
+    all_registrations = "".join(registrations) + "".join(tier2_registrations)
 
     return f'''"""Rocky Bridge MCP Server for {plan.app_label} (`{plan.package_name}`).
 
-Generated from `mcp_spec.md` (Phase A: Tier 1 Safe Autonomous + server-side policy guard).
+Generated from `mcp_spec.md` ({phase_label} + server-side policy guard).
 Run over stdio via: `uv run rocky serve {plan.mcp_name}`
 """
 
@@ -429,6 +598,7 @@ from pathlib import Path
 from typing import Any
 
 from rocky_core.antigravity import replay_playbook_hybrid
+{approval_import}
 from rocky_core.device import AndroidDevice
 from rocky_core.mcp_app import RockyMcpApp, error_tool_result
 from rocky_core.policies import DEFAULT_POLICIES_PATH, RockyPoliciesConfig
@@ -445,6 +615,7 @@ def create_bridge_app(
     device: AndroidDevice | None = None,
     serial: str | None = None,
     policies_path: Path | None = None,
+    ledger_path: Path | None = None,
     tool_prefix: str = "",
 ) -> RockyMcpApp:
     """Create the standardized RockyMcpApp server for {plan.app_label}."""
@@ -463,6 +634,7 @@ def create_bridge_app(
         detect_screen=detect_screen,
         tool_prefix=tool_prefix,
     )
+{approval_setup}
 
     def _enforce_policy(feature_id: str) -> Any | None:
         if feature_id in FORBIDDEN_FEATURES:
@@ -499,7 +671,7 @@ def create_bridge_app(
             "message": res.message,
             "steps_executed": res.steps_executed,
         }}
-{"".join(registrations)}
+{all_registrations}
     return app
 
 
@@ -581,6 +753,7 @@ def scaffold_tier1_bridge(
     *,
     library_dir: Path,
     work_dir: Path | None = None,
+    include_tier2: bool = True,
     use_agy_refine: bool = False,
     model: str | None = None,
     on_progress: ProgressCallback | None = None,
@@ -624,9 +797,15 @@ def scaffold_tier1_bridge(
         '"""Grounded Tier 1 Safe workflows."""\n',
         encoding="utf-8",
     )
+    has_tier2 = bool(include_tier2 and plan.tier2_features)
     (bridge_dir / "selectors.py").write_text(_build_selectors_py(plan, graph), encoding="utf-8")
     (flows_dir / "tier1_safe.py").write_text(_build_tier1_flows_py(plan), encoding="utf-8")
-    (bridge_dir / "bridge.py").write_text(_build_bridge_py(plan), encoding="utf-8")
+    tier2_flow_path = flows_dir / "tier2_gated.py"
+    if has_tier2:
+        tier2_flow_path.write_text(_build_tier2_flows_py(plan), encoding="utf-8")
+    elif tier2_flow_path.is_file():
+        tier2_flow_path.unlink()
+    (bridge_dir / "bridge.py").write_text(_build_bridge_py(plan, include_tier2=has_tier2), encoding="utf-8")
 
     refined = False
     if use_agy_refine:
@@ -640,11 +819,17 @@ def scaffold_tier1_bridge(
     # Generate multi-condition golden pytest suite
     from ..verifier.golden_tests import write_golden_test_suite
 
-    write_golden_test_suite(bridge_dir=bridge_dir, plan=plan)
+    write_golden_test_suite(bridge_dir=bridge_dir, plan=plan, include_tier2=has_tier2)
 
     # Count Python LOC (excluding generated tests)
-    py_files = [bridge_dir / "selectors.py", flows_dir / "tier1_safe.py", bridge_dir / "bridge.py"]
-    total_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in py_files if p.is_file())
+    py_files = [
+        bridge_dir / "selectors.py",
+        flows_dir / "tier1_safe.py",
+        flows_dir / "tier2_gated.py",
+        bridge_dir / "bridge.py",
+    ]
+    total_loc = sum(len(pf.read_text(encoding="utf-8").splitlines()) for pf in py_files if pf.is_file())
+    phase_status = "phase_b_ready" if has_tier2 else "phase_a_ready"
 
     # Register cleanly in `library/index.yaml`
     register_library_bridge(
@@ -657,7 +842,7 @@ def scaffold_tier1_bridge(
             tier1_tool_count=len(plan.tier1_features),
             tier2_tool_count=len(plan.tier2_features),
             forbidden_count=len(plan.forbidden_features),
-            status="phase_a_ready",
+            status=phase_status,
         ),
     )
 
@@ -667,8 +852,14 @@ def scaffold_tier1_bridge(
         apk_package=plan.package_name,
         app_label=plan.app_label,
         tier1_tools=[_safe_py_ident(f.tool_name) for f in plan.tier1_features],
+        tier2_tools=[_safe_py_ident(f.tool_name) for f in plan.tier2_features] if has_tier2 else [],
         skipped_forbidden=[f.feature_id for f in plan.forbidden_features],
         fixtures_copied=fixtures_copied,
         total_python_loc=total_loc,
+        phase=phase_status,
         refined_by_agent=refined,
     )
+
+
+# Alias for Phase B full builds
+scaffold_bridge = scaffold_tier1_bridge

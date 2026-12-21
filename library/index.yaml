@@ -1,0 +1,62 @@
+schema_version: '2.2'
+bridges:
+  formhealth:
+    mcp_name: formhealth
+    apk_package: co.formhealth
+    app_label: Formhealth
+    bridge_dir: formhealth
+    tier1_tool_count: 11
+    tier2_tool_count: 7
+    forbidden_count: 0
+    status: phase_b_ready
+    updated_at: '2026-12-21T04:00:32.277614+00:00'
+  dignity-health:
+    mcp_name: dignity-health
+    apk_package: org.dignityhealth.healthelife.chw_ca.play
+    app_label: Dignity Health
+    bridge_dir: dignity-health
+    tier1_tool_count: 6
+    tier2_tool_count: 2
+    forbidden_count: 0
+    status: phase_b_ready
+    updated_at: '2026-12-21T04:02:52.803554+00:00'
+  amazon-pharmacy:
+    mcp_name: amazon-pharmacy
+    apk_package: com.amazon.mShop.android.shopping
+    app_label: Amazon Pharmacy
+    bridge_dir: amazon-pharmacy
+    tier1_tool_count: 3
+    tier2_tool_count: 0
+    forbidden_count: 0
+    status: phase_a_ready
+    updated_at: '2026-12-21T04:02:53.321507+00:00'
+  google-voice:
+    mcp_name: google-voice
+    apk_package: com.google.android.apps.googlevoice
+    app_label: Google Voice
+    bridge_dir: google-voice
+    tier1_tool_count: 4
+    tier2_tool_count: 1
+    forbidden_count: 0
+    status: phase_b_ready
+    updated_at: '2026-12-21T04:02:53.819362+00:00'
+  included-health:
+    mcp_name: included-health
+    apk_package: com.grandroundshealth.m
+    app_label: Included Health
+    bridge_dir: included-health
+    tier1_tool_count: 9
+    tier2_tool_count: 1
+    forbidden_count: 0
+    status: phase_b_ready
+    updated_at: '2026-12-21T04:02:54.330699+00:00'
+  form-health:
+    mcp_name: form-health
+    apk_package: co.formhealth
+    app_label: Form Health (Legacy Surface)
+    bridge_dir: form-health
+    tier1_tool_count: 6
+    tier2_tool_count: 3
+    forbidden_count: 0
+    status: phase_b_ready
+    updated_at: '2026-12-21T04:02:54.870454+00:00'
