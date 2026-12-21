@@ -103,6 +103,14 @@ Heuristic XML-diff compilers occasionally mis-infer edge cases (such as toggling
    - Whenever `login.lock.json` matches `sha256(login.md)`, Rocky runs the deterministic `LoginPlayer` in **2–4 seconds with 0 LLM tokens** (100% local on the mini PC).
    - If the app updates its UI and a locked step breaks, Rocky automatically escalates back to Antigravity with `login.md` to self-heal and refresh `login.lock.json`.
 
+
+#### Hardened Stage 1 Guarantees (Verified Live on B-Tab)
+- **Strict Post-Login-Start OTP Freshness (Email & SMS):** Every OTP provider records the tablet's own Unix clock (`adb shell date +%s`) right when login begins and strictly rejects any email, text message, or Android notification older than that timestamp (`mUpdateTimeMs >= login_started_ms`, zero backwards skew).
+- **Resilient On-Tablet Inbox Recovery (Gmail / Google Voice / Messages):** When falling back from the Android Notification Shade to the helper app UI, Rocky automatically taps `"New messages"` / `"Show"` / `"Refresh"` popups, backs out of previously opened old threads to the main inbox list, pulls-to-refresh using the real tablet viewport dimensions, scrolls stacked conversation threads to the bottom, and extracts the **newest (bottom-most)** verification code.
+- **Explicit Per-App Username + Encrypted Password Capture:** When the user selects Username + Password (or Username + Google Voice), `watch-login` explicitly prompts for both the app-specific username (`apps.<apk_package>.username` in `~/.config/rocky/config.yaml`) and hidden password encrypted into `~/.config/rocky/secrets.enc` (`vault:<apk_package>/<identity>`). Raw secrets never appear in `login.md`, `login.lock.json`, XML fixtures, or Antigravity prompts.
+- **Instant Pre-Authenticated Capture:** Selecting Option 5 (*user logs in manually — no automated login needed*) snapshots the open app's authenticated shell immediately with zero extra prompts.
+- **Fast Antigravity Verification & Zero-Token Fast-Path:** Antigravity runs with `--effort low --disable-slash-commands`, auto-returned post-action `screen` snapshots, and compound `rocky driver fill-form` (username + password + submit in one call) to verify & lock `login.lock.json` in ~15–20s; subsequent replays execute deterministically in ~3–5s with 0 LLM tokens.
+
 ### Stage 2 — Autonomous App Feature Discovery
 1. Now inside the authenticated app, Rocky asks: *"Ready for me to explore the app safely (read-only) to find its features? [Y/n]"*
 2. Rocky autonomously walks through the app's screens (bottom tabs, navigation drawers, search bars, list screens, safe read-only disclosure toggles like *"Show Weight History"* or *"Upcoming / Past"*, and representative detail screens).

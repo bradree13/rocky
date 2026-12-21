@@ -22,3 +22,6 @@ profiles.yaml
 .DS_Store
 .vscode/
 .idea/
+
+# Local walkthrough/replay scratch workspaces
+.rocky-work/

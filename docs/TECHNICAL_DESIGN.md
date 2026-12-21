@@ -195,6 +195,15 @@ flowchart LR
 - **`rocky_core.antigravity`** (`find_agy_binary`, `run_agy_prompt`, `run_playbook_with_agy`, `replay_playbook_hybrid`): Orchestrates `agy -p ... --dangerously-skip-permissions --output-format stream-json` with concurrent stderr draining, live progress streaming, automatic Fast-Path → Antigravity self-healing, and explicit `--agent`/`--heal` and `--fast-only` modes.
 - **`rocky_builder.recorder.playbook_synthesizer`**: Converts `WalkthroughSession` into PHI-redacted `walkthrough_trace.json` and synthesizes clean `login.md` via Antigravity (or improved offline deterministic fallback when `--no-agent` is passed).
 
+
+**Hardened Runtime Details (Verified Live on B-Tab):**
+- **Low-Latency Antigravity Execution (`rocky_core.antigravity`):** Runs a `<1s` `agy login --status` preflight (diagnosing macOS SSH Keychain `exit status 36` immediately with `security unlock-keychain` / `agy login --no-browser` instructions), launches `agy` with `--effort low --disable-slash-commands`, and passes `--since-epoch <tablet_epoch>` captured from `AndroidDevice.tablet_epoch_seconds()` before step 1.
+- **Zero-Wasted-Turn `rocky driver` (`rocky_core.driver`):** Every mutating command (`launch`, `tap`, `fill-slot`, `fill-form`, `back`, `wait`) auto-returns the compact post-action `screen` JSON (eliminating redundant `inspect` turns), and compound `fill-form` resolves username/email + encrypted password + dismisses Chrome autofill sheets + taps Submit in one ADB session.
+- **Strict Post-Login-Start OTP Engine (`rocky_core.otp.tablet_app`, `time_utils.py`, `gmail.py`, `google_voice.py`, `notification.py`):**
+  - Stage A strictly enforces `rec.updated_ms >= login_started_ms` (zero backwards grace slop, undated notifications rejected).
+  - Stage B taps `"New messages"` / `"Show"` / `"Refresh"` banners (`_tap_new_messages_banner`), backs out of previously opened old threads (`_ensure_inbox_list`), pulls-to-refresh using true `screen_size()` (`_display_dims`), rejects stale rows via `has_fresh_ui_timestamp(..., skew_seconds=0)`, scrolls multi-message threads to the bottom, and extracts the **bottom-most (newest)** code.
+- **APK-Keyed Config & Explicit Credential Capture (`profiles.py`, `recipe_compiler.py`, `playbook_synthesizer.py`):** All bindings in `~/.config/rocky/config.yaml`, encrypted entries in `~/.config/rocky/secrets.enc` (`vault:<apk_package>/<identity>`), and `.rocky-work/<apk_package>/` workspaces are keyed by canonical APK package name while recording the user's chosen `mcp_name`. Option 1/4 always prompts for & saves both per-app username and encrypted password; Option 5 captures the open authenticated shell immediately.
+
 ## 4. Deep Dive: Stage 2 & Stage 3 — App Discovery & Two-Tier Feature Taxonomy
 
 ### 4.1 Three Capability Buckets -> Two Runtime Safety Tiers
