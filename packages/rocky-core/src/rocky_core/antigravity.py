@@ -392,7 +392,7 @@ def run_playbook_with_agy(
                 mode_used="antigravity",
                 message=(
                     "Antigravity finished without confirming logged-in shell (`verify-logged-in`). "
-                    f"Agent summary: {res.text[:240]}"
+                    f"Agent summary: {res.text[:1200]}"
                 ),
                 steps_executed=len(events),
             )

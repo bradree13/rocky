@@ -320,3 +320,47 @@ def test_upfront_login_patterns_guide_clarification_and_playbook(tmp_path: Path)
     assert "login_pattern: username_gvoice" in gv_md
     assert "otp_helper_package: com.google.android.apps.googlevoice" in gv_md
     assert "{{identity.username}}" in gv_md
+
+
+def test_rocky_tablet_driver_fetch_otp_uses_otp_code_and_records_trace(tmp_path: Path) -> None:
+    from rocky_core.device import parse_hierarchy
+    from rocky_core.driver import RockyTabletDriver
+    from rocky_core.otp.base import OtpCode
+
+    trace_path = tmp_path / "driver_trace.jsonl"
+    otp_nodes = parse_hierarchy(FORM_OTP_XML)
+    home_nodes = parse_hierarchy(FORM_HOME_XML)
+
+    fake_dev = MagicMock()
+    fake_dev.current_app.return_value = ("co.formhealth", ".Main")
+    fake_dev.dump_nodes.side_effect = [otp_nodes, otp_nodes, otp_nodes, home_nodes]
+
+    with (
+        patch("rocky_core.driver.AndroidDevice", return_value=fake_dev),
+        patch(
+            "rocky_core.driver.OnTabletOtpProvider.wait_for_code_sync",
+            return_value=OtpCode(code="847291", source="tablet_notification:com.google.android.gm"),
+        ),
+    ):
+        drv = RockyTabletDriver(serial="192.168.1.251:5555", package_name="co.formhealth", trace_log=trace_path)
+        res = drv.fetch_otp(
+            helper_package="com.google.android.gm",
+            target_package="co.formhealth",
+            sender_hint="Form Health Notifications",
+            resource_id="login-code-input",
+            submit_id="login-verify-code-btn",
+        )
+        assert res["ok"] is True
+        assert res["code_length"] == 6
+        assert res["submitted"] is True
+        fake_dev.set_field_text.assert_called_once()
+        assert fake_dev.set_field_text.call_args.args[1] == "847291"
+
+        v_res = drv.verify_logged_in(package_name="co.formhealth", expected_ids=["tab-home", "tab-vitals"])
+        assert v_res["ok"] is True
+
+    # Verify JSONL trace recorded both otp_verify and verified_shell cleanly
+    from rocky_core.playbook import load_driver_trace
+    events = load_driver_trace(trace_path)
+    assert [e.action for e in events] == ["otp_verify", "verified_shell"]
+    assert events[0].submit_selector_chain[0].resource_id == "login-verify-code-btn"

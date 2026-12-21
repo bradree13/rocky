@@ -469,7 +469,7 @@ class RockyTabletDriver:
         if live_otp_node is None:
             return {"ok": False, "error": f"Returned to {pkg} but could not re-locate OTP input field."}
 
-        self.dev.set_field_text(live_otp_node, otp_code.value)
+        self.dev.set_field_text(live_otp_node, otp_code.code)
         self.dev.hide_keyboard()
         time.sleep(0.5)
 
@@ -507,7 +507,7 @@ class RockyTabletDriver:
         return {
             "ok": True,
             "source": otp_code.source,
-            "code_length": len(otp_code.value),
+            "code_length": len(otp_code.code),
             "submitted": submitted,
         }
 
