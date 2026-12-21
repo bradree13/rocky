@@ -1550,7 +1550,7 @@
       cat.features.push({
         feature_id: clean,
         tool_name: clean,
-        title: clean.replace(/_/g, ' ').replace(/\w/g, c => c.toUpperCase()),
+        title: clean.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
         description: desc,
         bucket: 'tier1_read',
         runtime_tier: 'tier1_safe',
@@ -1627,9 +1627,7 @@
       document.getElementById('terminal-drawer').classList.remove('collapsed');
 
       const out = document.getElementById('terminal-output');
-      out.textContent = `$ ${runSummary.command}
-
-`;
+      out.textContent = `$ ${runSummary.command}\n\n`;
       setRunBadge('running', runSummary.command);
 
       const es = new EventSource(`/api/runs/${encodeURIComponent(runSummary.run_id)}/stream`);
@@ -1674,9 +1672,7 @@
       state.activeRunId = rid;
       document.getElementById('terminal-drawer').classList.remove('collapsed');
       const out = document.getElementById('terminal-output');
-      out.textContent = `$ ${data.command}
-
-${data.output || ''}`;
+      out.textContent = `$ ${data.command}\n\n${data.output || ''}`;
       out.scrollTop = out.scrollHeight;
       setRunBadge(data.status, data.command);
       if (data.status === 'running') attachRunStream(data);
@@ -1685,8 +1681,7 @@ ${data.output || ''}`;
     async function sendTerminalInput() {
       if (!state.activeRunId) return;
       const inp = document.getElementById('terminal-stdin');
-      const text = inp.value + '
-';
+      const text = inp.value + '\n';
       inp.value = '';
       await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/input`, {
         method: 'POST',
@@ -1700,8 +1695,7 @@ ${data.output || ''}`;
       await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/input`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: '
-' }),
+        body: JSON.stringify({ text: '\n' }),
       });
     }
 

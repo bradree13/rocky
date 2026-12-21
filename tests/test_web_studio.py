@@ -380,3 +380,35 @@ async def test_web_studio_native_phase2_guidance_and_phase3_interactive_review(t
     assert "view_labs" in spec_text
     assert "send_message" in spec_text
     assert "delete_account" in spec_text
+
+
+def test_web_studio_index_html_js_syntax_valid() -> None:
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+    html_path = (
+        find_repo_library_dir().parent
+        / "packages"
+        / "rocky-builder"
+        / "src"
+        / "rocky_builder"
+        / "web"
+        / "static"
+        / "index.html"
+    )
+    html = html_path.read_text(encoding="utf-8")
+    m = re.search(r"<script>([\s\S]*?)</script>", html)
+    assert m is not None
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+        tf.write(m.group(1))
+        tmp_js = Path(tf.name)
+    try:
+        res = subprocess.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"JS syntax error in index.html:\n{res.stderr}"
+    finally:
+        tmp_js.unlink(missing_ok=True)
