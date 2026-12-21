@@ -26,6 +26,7 @@ class LoginPlaybookMeta(BaseModel):
 
     schema_version: str = "2.2"
     slug: str
+    mcp_name: str | None = None
     app_label: str
     package_name: str
     login_pattern: str | None = None

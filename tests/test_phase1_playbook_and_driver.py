@@ -409,8 +409,8 @@ def test_password_pattern_prompts_and_saves_both_username_and_password(tmp_path:
     mock_pw.assert_called_once()
     assert clarified.app_username == "custom_portal_user@work.com"
     assert clarified.app_email == "custom_portal_user@work.com"
-    assert clarified.password_secret_ref == "vault:portalapp/brad"
-    assert store.resolve("vault:portalapp/brad") == "SuperSecret!123"
+    assert clarified.password_secret_ref == "vault:com.example.portal/brad"
+    assert store.resolve("vault:com.example.portal/brad") == "SuperSecret!123"
 
     # Synthesize playbook and verify config.yaml persisted BOTH username/email and password_ref (zero raw password!)
     md_path, md_text, _ = synthesize_login_playbook(
@@ -425,6 +425,8 @@ def test_password_pattern_prompts_and_saves_both_username_and_password(tmp_path:
     assert "SuperSecret!123" not in md_text
     assert "SuperSecret!123" not in cfg_path.read_text(encoding="utf-8")
     reloaded = RockyUserConfig.load(cfg_path)
-    assert reloaded.apps["portalapp"].username == "custom_portal_user@work.com"
-    assert reloaded.apps["portalapp"].email == "custom_portal_user@work.com"
-    assert reloaded.apps["portalapp"].password_ref == "vault:portalapp/brad"
+    assert reloaded.apps["com.example.portal"].mcp_name == "portalapp"
+    assert reloaded.apps["com.example.portal"].package_name == "com.example.portal"
+    assert reloaded.apps["com.example.portal"].username == "custom_portal_user@work.com"
+    assert reloaded.apps["com.example.portal"].email == "custom_portal_user@work.com"
+    assert reloaded.apps["com.example.portal"].password_ref == "vault:com.example.portal/brad"

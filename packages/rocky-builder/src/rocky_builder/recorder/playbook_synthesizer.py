@@ -160,6 +160,7 @@ REQUIRED YAML FRONTMATTER (copy these exact values; you may populate `authentica
 ```yaml
 schema_version: '2.2'
 slug: {meta.slug}
+{f"mcp_name: {meta.mcp_name}" if meta.mcp_name else ""}
 app_label: {meta.app_label}
 package_name: {meta.package_name}
 {f"login_pattern: {meta.login_pattern}" if meta.login_pattern else ""}
@@ -339,6 +340,7 @@ def synthesize_login_playbook(
     meta = LoginPlaybookMeta(
         schema_version="2.2",
         slug=slug,
+        mcp_name=slug,
         app_label=session.app_label,
         package_name=session.package_name,
         login_pattern=(pattern.pattern_id if pattern else session.login_pattern),
@@ -361,9 +363,12 @@ def synthesize_login_playbook(
                     type="tablet_app",
                     helper_package=meta.otp_helper_package,
                 )
+        apk_key = session.package_name or slug
         default_ident = next(iter(cfg.identities.keys()), "default")
-        existing = cfg.apps.get(slug)
-        cfg.apps[slug] = AppBindingConfig(
+        existing = cfg.apps.get(apk_key) or cfg.apps.get(slug)
+        cfg.apps[apk_key] = AppBindingConfig(
+            mcp_name=slug,
+            package_name=session.package_name or None,
             identity=meta.identity_name or (existing.identity if existing else default_ident),
             username=clarified.app_username or (existing.username if existing else None),
             email=clarified.app_email or (existing.email if existing else None),

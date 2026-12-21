@@ -91,7 +91,8 @@ def prompt_observed_slots(
         or "secret.password" in slots
     )
     if ask_username and not non_interactive:
-        existing_app = cfg.apps.get(slug)
+        apk_key = session.package_name or slug
+        existing_app = cfg.apps.get(apk_key) or cfg.apps.get(slug)
         ident_obj = cfg.identities.get(chosen_identity) if chosen_identity else None
         default_user = (
             (existing_app.username if existing_app and existing_app.username else None)
@@ -111,7 +112,13 @@ def prompt_observed_slots(
 
     password_ref: str | None = None
     if "secret.password" in slots:
-        password_ref = f"vault:{slug}/{chosen_identity or 'default'}"
+        apk_key = session.package_name or slug
+        existing_app_pw = cfg.apps.get(apk_key) or cfg.apps.get(slug)
+        canonical_ref = f"vault:{apk_key}/{chosen_identity or 'default'}"
+        if existing_app_pw and existing_app_pw.password_ref and secrets.resolve(existing_app_pw.password_ref):
+            password_ref = existing_app_pw.password_ref
+        else:
+            password_ref = canonical_ref
         if not non_interactive:
             already_saved = bool(secrets.resolve(password_ref))
             pw_prompt = (
@@ -121,6 +128,7 @@ def prompt_observed_slots(
             )
             pw = questionary.password(pw_prompt).ask()
             if pw:
+                password_ref = canonical_ref
                 secrets.store(password_ref, pw)
 
     otp_kind: OtpKind = "none"
@@ -388,7 +396,10 @@ def compile_login_recipe(
 
     if bind_config_path is not None:
         cfg = RockyUserConfig.load(bind_config_path)
-        binding = cfg.apps.get(slug, AppBindingConfig())
+        apk_key = session.package_name or slug
+        binding = cfg.apps.get(apk_key) or cfg.apps.get(slug) or AppBindingConfig()
+        binding.mcp_name = slug
+        binding.package_name = session.package_name or None
         if clarified.identity_name:
             binding.identity = clarified.identity_name
         if clarified.app_username:
@@ -399,7 +410,7 @@ def compile_login_recipe(
             binding.password_ref = clarified.password_secret_ref
         if clarified.otp_channel_name:
             binding.otp_channel = clarified.otp_channel_name
-        cfg.apps[slug] = binding
+        cfg.apps[apk_key] = binding
         cfg.save(bind_config_path)
 
     return recipe

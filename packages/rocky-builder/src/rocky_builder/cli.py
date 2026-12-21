@@ -199,9 +199,31 @@ def cmd_watch_login(
         raise typer.Exit(code=1)
 
     pkg = report.foreground_package or "unknown"
-    app_label = pkg.rsplit(".", 1)[-1].replace("_", " ").replace("-", " ").title()
-    resolved_slug = slug or re.sub(r"[^a-z0-9]+", "-", app_label.lower()).strip("-") or "custom-app"
-    target_dir = out_dir or (Path.cwd() / ".rocky-work" / resolved_slug)
+    # Build a smarter suggested MCP server name (avoid 1-letter suffixes like `.m` in `com.grandroundshealth.m`)
+    pkg_parts = [p for p in pkg.split(".") if p and p.lower() not in {"com", "org", "net", "io", "co", "android", "app", "mobile"}]
+    best_part = pkg_parts[-1] if pkg_parts else pkg
+    if len(best_part) <= 2 and len(pkg_parts) >= 2:
+        best_part = pkg_parts[-2]
+    existing_cfg = cfg.apps.get(pkg)
+    suggested_name = (
+        (existing_cfg.mcp_name if existing_cfg and existing_cfg.mcp_name else None)
+        or re.sub(r"[^a-z0-9-]+", "-", best_part.lower()).strip("-")
+        or "custom-app"
+    )
+    console.print(f"[bold cyan]Detected Android APK:[/bold cyan] [bold white]{pkg}[/bold white]")
+    if slug:
+        raw_mcp_name = slug
+    else:
+        entered_name = questionary.text(
+            f"Enter a name for this MCP server (saved under APK '{pkg}'):",
+            default=suggested_name,
+        ).ask()
+        raw_mcp_name = (entered_name or suggested_name).strip()
+
+    resolved_slug = re.sub(r"[^a-z0-9-]+", "-", raw_mcp_name.lower()).strip("-") or suggested_name
+    app_label = raw_mcp_name.replace("-", " ").replace("_", " ").title()
+    # Save all configuration & work artifacts keyed by canonical APK package name
+    target_dir = out_dir or (Path.cwd() / ".rocky-work" / pkg)
 
     dev = AndroidDevice(package_name=pkg, serial=report.selected_serial)
     if deep_link:
@@ -425,7 +447,8 @@ def cmd_driver_tap(
 @driver_app.command("fill-slot")
 def cmd_driver_fill_slot(
     target: str = typer.Option(..., "--target", help="Target ADB serial"),
-    slug: str = typer.Option(..., "--slug", help="App bridge slug"),
+    slug: str = typer.Option(..., "--slug", help="App bridge slug / MCP server name"),
+    pkg: str | None = typer.Option(None, "--pkg", help="Android APK package name (config lookup key)"),
     slot: str = typer.Option(..., "--slot", help="identity.email|identity.phone|identity.username|identity.display_name|secret.password"),
     identity: str | None = typer.Option(None, "--identity", help="Named identity from config.yaml"),
     resource_id: str | None = typer.Option(None, "--id", help="Input resource-id"),
@@ -435,12 +458,13 @@ def cmd_driver_fill_slot(
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
 ) -> None:
     """Fill an input field from shared identity/vault slot WITHOUT exposing raw values to LLM."""
-    drv = RockyTabletDriver(serial=target, trace_log=trace_log, config_path=config_path)
+    drv = RockyTabletDriver(serial=target, package_name=pkg or "", trace_log=trace_log, config_path=config_path)
     _emit_driver_json(
         drv.fill_slot(
             slot=slot,  # type: ignore[arg-type]
             slug=slug,
             identity_name=identity,
+            package_name=pkg,
             resource_id=resource_id,
             content_desc=content_desc,
             text=text,

@@ -306,7 +306,7 @@ AVAILABLE DRIVER COMMANDS (use these exact flags so every verified step is recor
 3. Tap an element (prefer `--id`, then `--desc`, then `--text`):
    `{driver_cmd} tap {common_flags} --id <resource_id>` (or `--desc "<desc>"` / `--text "<text>"`)
 4. Fill an identity or secret slot (NEVER read config files or type raw passwords yourself!):
-   `{driver_cmd} fill-slot {common_flags} --slug {shlex.quote(meta.slug)} --slot <identity.email|identity.phone|identity.username|secret.password> {'--identity ' + shlex.quote(meta.identity_name) + ' ' if meta.identity_name else ''}--id <input_id>`
+   `{driver_cmd} fill-slot {common_flags} --pkg {shlex.quote(meta.package_name)} --slug {shlex.quote(meta.slug)} --slot <identity.email|identity.phone|identity.username|secret.password> {'--identity ' + shlex.quote(meta.identity_name) + ' ' if meta.identity_name else ''}--id <input_id>`
 5. Fetch & submit on-tablet OTP:
    {otp_guidance}
 6. Wait if a screen is still loading:

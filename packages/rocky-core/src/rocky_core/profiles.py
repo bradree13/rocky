@@ -65,8 +65,10 @@ class DeviceConfig(BaseModel):
 
 
 class AppBindingConfig(BaseModel):
-    """Per-app runtime binding referencing a shared identity and OTP channel."""
+    """Per-app runtime binding keyed by Android APK package name (with user-defined MCP server name)."""
 
+    mcp_name: str | None = None
+    package_name: str | None = None
     identity: str | None = None
     username: str | None = None
     email: str | None = None
@@ -150,7 +152,12 @@ def resolve_app_runtime(
     """Merge shared identity, OTP channel, device serial, secrets, and env overrides."""
     cfg = user_config or RockyUserConfig.load()
     secrets = secret_store or SecretStore()
-    binding = cfg.apps.get(app_slug, AppBindingConfig())
+    binding = cfg.apps.get(package_name) or cfg.apps.get(app_slug)
+    if binding is None:
+        binding = next(
+            (b for b in cfg.apps.values() if b.mcp_name == app_slug or (package_name and b.package_name == package_name)),
+            AppBindingConfig(),
+        )
 
     identity_name = binding.identity
     if identity_name is None and len(cfg.identities) == 1:

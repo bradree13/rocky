@@ -295,17 +295,33 @@ class RockyTabletDriver:
         slot: FieldSlot,
         slug: str,
         identity_name: str | None = None,
+        package_name: str | None = None,
     ) -> tuple[str | None, str]:
         cfg = RockyUserConfig.load(self.config_path) if self.config_path else RockyUserConfig.load()
-        binding = cfg.apps.get(slug)
+        pkg_key = package_name or self.package_name or ""
+        binding = (
+            (cfg.apps.get(pkg_key) if pkg_key else None)
+            or cfg.apps.get(slug)
+            or next(
+                (b for b in cfg.apps.values() if b.mcp_name == slug or (pkg_key and b.package_name == pkg_key)),
+                None,
+            )
+        )
 
         if slot == "secret.password":
             ident_for_pw = identity_name or (binding.identity if binding and binding.identity else None) or "default"
-            ref = (binding.password_ref if binding and binding.password_ref else None) or f"vault:{slug}/{ident_for_pw}"
-            val = SecretStore().resolve(ref)
-            if not val:
-                return None, f"Password for '{slug}' (ref={ref}) not found in Rocky SecretStore."
-            return val, ""
+            candidates = []
+            if binding and binding.password_ref:
+                candidates.append(binding.password_ref)
+            if pkg_key:
+                candidates.append(f"vault:{pkg_key}/{ident_for_pw}")
+            candidates.append(f"vault:{slug}/{ident_for_pw}")
+            store = SecretStore()
+            for ref in candidates:
+                val = store.resolve(ref)
+                if val:
+                    return val, ""
+            return None, f"Password for '{pkg_key or slug}' (tried {candidates}) not found in Rocky SecretStore."
 
         ident_key = identity_name or (binding.identity if binding and binding.identity else None)
         if not ident_key and cfg.identities:
@@ -332,13 +348,14 @@ class RockyTabletDriver:
         slot: FieldSlot,
         slug: str,
         identity_name: str | None = None,
+        package_name: str | None = None,
         resource_id: str | None = None,
         content_desc: str | None = None,
         text: str | None = None,
         pause: float = 0.6,
     ) -> dict[str, Any]:
         """Type a secret or identity slot locally WITHOUT exposing its value to stdout/LLM."""
-        value, err = self._resolve_slot_value(slot=slot, slug=slug, identity_name=identity_name)
+        value, err = self._resolve_slot_value(slot=slot, slug=slug, identity_name=identity_name, package_name=package_name)
         if err or value is None:
             return {"ok": False, "error": err}
 

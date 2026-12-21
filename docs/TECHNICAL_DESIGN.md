@@ -163,6 +163,9 @@ Keeping OTP retrieval entirely on the tablet eliminates desktop OAuth setup and 
 ---
 
 
+
+> **APK-Keyed Configuration & User-Defined MCP Name:** Rocky stores all per-app configuration (`~/.config/rocky/config.yaml`), encrypted secrets (`vault:<apk_package>/<identity>`), and workspace artifacts (`.rocky-work/<apk_package>/`) keyed by the canonical **Android APK package name** (e.g., `com.grandroundshealth.m`). At the start of `watch-login`, Rocky displays the detected APK package name and asks the user to choose a friendly **MCP server name** (`mcp_name`, e.g., `included-health`).
+
 > **Upfront General Login Direction (`watch-login` Step 0):** Before passively recording, Rocky asks 1 plain-English multiple-choice question about the general sign-in pattern *(1. Username + password; 2. Email + Gmail code; 3. Phone + Google Voice SMS; 4. Username + Google Voice SMS; 5. Manual/already signed in — no login needed; 6. Custom)*. Rocky then monitors the live walkthrough to capture every extra detail (mode toggles like *Use Email*, popups, exact anchors, or unexpected 2FA) and feeds both the declared direction and redacted trace into `login.md` synthesis. Option 5 skips login recording and captures the authenticated shell immediately.
 
 ### 3.4 Option B Hybrid Playbook Architecture (`login.md` + `rocky driver` + `login.lock.json`)
