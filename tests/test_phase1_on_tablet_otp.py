@@ -158,12 +158,12 @@ async def test_stage_b_direct_gmail_app_fallback_and_full_zero_oauth_login() -> 
                 return _xml_doc(
                     taskbar
                     + _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="toolbar", bounds="[0,36][800,104]")
-                    + _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_1", text="Form Health — Your login code", clickable=True, bounds="[20,150][780,260]")
+                    + _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_1", text="Form Health — Your login code — Just now", clickable=True, bounds="[20,150][780,260]")
                 )
             if self.screen == "gmail_detail":
                 return _xml_doc(
                     taskbar
-                    + _xnode(pkg=GMAIL_PKG, text="Form Health", bounds="[20,140][400,190]")
+                    + _xnode(pkg=GMAIL_PKG, text="Form Health — Just now", bounds="[20,140][400,190]")
                     + _xnode(pkg=GMAIL_PKG, text="Your one-time login code is 492817", bounds="[20,220][780,290]")
                 )
             return _xml_doc(
@@ -270,3 +270,102 @@ def test_auto_detected_helper_package_compiles_to_tablet_app_recipe() -> None:
     assert recipe.otp_helper_package == GMAIL_PKG
     assert recipe.steps[0].otp_kind == "tablet_app"
     assert recipe.steps[0].otp_helper_package == GMAIL_PKG
+
+
+def test_gmail_stage_b_rejects_stale_emails_and_picks_newest_bottom_code_in_thread() -> None:
+    """Strict freshness: reject older Gmail rows and extract the bottom-most newest code in a thread."""
+    login_start = datetime(2026, 12, 20, 16, 36, 27)
+    GVOICE_PKG = "com.google.android.apps.googlevoice"
+
+    class _StackedGmailDevice:
+        def __init__(self) -> None:
+            self.active_pkg = FORM_PKG
+            self.poll_count = 0
+            self.screen = "inbox"
+
+        def shell(self, cmd: str) -> str:
+            # Stage A has ONLY a stale notification from 5 seconds BEFORE login started!
+            if "dumpsys notification" in cmd:
+                stale_ms = int(login_start.timestamp() * 1000) - 5_000
+                return (
+                    f"NotificationRecord(0x1: pkg={GMAIL_PKG} user=0 id=1)\n"
+                    f"  mUpdateTimeMs={stale_ms}\n"
+                    "  android.title=SpannableString (Form Health Notifications)\n"
+                    "  android.bigText=SpannableString (Your login code is 111111)\n"
+                )
+            return ""
+
+        def launch_app(self, pkg: str | None = None, *, stop_first: bool = False, wait: float = 0.0) -> None:
+            del stop_first, wait
+            if pkg == GMAIL_PKG:
+                self.poll_count += 1
+                self.screen = "inbox"
+            self.active_pkg = pkg or self.active_pkg
+
+        def swipe(self, *args, **kwargs) -> None:
+            return None
+
+        def tap_node(self, node: UiNode, pause: float = 0.0) -> None:
+            del node, pause
+            self.screen = "thread"
+
+        def press_back(self, pause: float = 0.0) -> None:
+            del pause
+            self.screen = "inbox"
+
+        def dump_nodes(self) -> list[UiNode]:
+            if self.screen == "inbox":
+                if self.poll_count == 1:
+                    # First check: ONLY stale 16:30 email exists -> MUST be rejected!
+                    xml = _xml_doc(
+                        _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_old", text="Form Health Notifications | Your login code | 16:30", clickable=True, bounds="[20,150][780,260]")
+                    )
+                else:
+                    # Second check: new 16:37 email arrived in the stacked thread!
+                    xml = _xml_doc(
+                        _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_new", text="Form Health Notifications | Your login code | 16:37", clickable=True, bounds="[20,150][780,260]")
+                    )
+                return parse_hierarchy(xml)
+            # Thread view contains OLD message (16:30 -> 111111) at top AND NEW message (16:37 -> 998877) at bottom!
+            thread_xml = _xml_doc(
+                _xnode(pkg=GMAIL_PKG, text="Form Health Notifications 16:30", bounds="[20,160][780,210]")
+                + _xnode(pkg=GMAIL_PKG, text="Your login code is 111111", bounds="[20,220][780,280]")
+                + _xnode(pkg=GMAIL_PKG, text="Form Health Notifications 16:37", bounds="[20,520][780,570]")
+                + _xnode(pkg=GMAIL_PKG, text="Your login code is 998877", bounds="[20,580][780,640]")
+            )
+            return parse_hierarchy(thread_xml)
+
+    dev = _StackedGmailDevice()
+    provider = OnTabletOtpProvider(
+        dev,  # type: ignore[arg-type]
+        helper_package=GMAIL_PKG,
+        target_package=FORM_PKG,
+        keyword_hints=("Form Health",),
+        notification_grace_seconds=0.0,
+    )
+    # 1st Stage B check sees only 16:30 -> MUST return None (never 111111!)
+    assert provider._check_notification_shade(since_epoch_ms=int(login_start.timestamp() * 1000)) is None
+    assert provider._check_helper_app_ui(requested_at=login_start) is None
+
+    # 2nd Stage B check sees 16:37 stacked thread -> MUST pick bottom-most newest code 998877!
+    found = provider._check_helper_app_ui(requested_at=login_start)
+    assert found is not None
+    assert found.code == "998877"
+
+    # Also verify Google Voice SMS provider strictly rejects codes from BEFORE login start
+    from rocky_core.otp.google_voice import GoogleVoiceOtpProvider
+
+    gv = GoogleVoiceOtpProvider(keyword_hints=("verification",))
+    stale_threads = [
+        {"sender": "98626", "preview": "Your verification code is 222222", "timestamp": "16:35"},
+        {"sender": "98626", "preview": "Your verification code is 333333", "timestamp": "Yesterday"},
+        {"sender": "98626", "preview": "Your verification code is 444444", "timestamp": None},
+    ]
+    assert gv.pick_code_from_threads(stale_threads, requested_at=login_start) is None
+
+    fresh_threads = stale_threads + [
+        {"sender": "98626", "preview": "Your verification code is 776655", "timestamp": "4:37 PM"},
+    ]
+    gv_found = gv.pick_code_from_threads(fresh_threads, requested_at=login_start)
+    assert gv_found is not None
+    assert gv_found.code == "776655"

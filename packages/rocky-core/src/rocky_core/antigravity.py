@@ -265,6 +265,7 @@ def build_agentic_replay_prompt(
     trace_log_path: Path,
     driver_cmd: str,
     no_auto_otp: bool = False,
+    login_started_epoch: float | None = None,
 ) -> str:
     """Build the disciplined Antigravity prompt to execute `login.md` via `rocky driver`."""
     meta = playbook.meta
@@ -280,6 +281,7 @@ def build_agentic_replay_prompt(
         else (
             f"When an OTP/verification code screen appears, call:\n"
             f"  {driver_cmd} fetch-otp {common_flags} "
+            f"{f'--since-epoch {int(login_started_epoch)} ' if login_started_epoch is not None else ''}"
             f"--helper {shlex.quote(meta.otp_helper_package or 'com.google.android.gm')} "
             f"--target-pkg {shlex.quote(meta.package_name)} "
             f"{'--sender ' + shlex.quote(meta.otp_sender_hint) + ' ' if meta.otp_sender_hint else ''}"
@@ -335,6 +337,14 @@ def run_playbook_with_agy(
     playbook = parse_login_playbook(md_path)
     lock_path = md_path.with_name("login.lock.json")
 
+    # Record exact tablet clock BEFORE login starts so OTP fetch rejects all prior emails/texts
+    try:
+        login_started_epoch = AndroidDevice(
+            package_name=playbook.meta.package_name, serial=target_serial
+        ).tablet_epoch_seconds()
+    except Exception:
+        login_started_epoch = time.time()
+
     with tempfile.TemporaryDirectory(prefix="rocky-agy-trace-") as tmpdir:
         trace_path = Path(tmpdir) / "driver_trace.jsonl"
         prompt = build_agentic_replay_prompt(
@@ -344,6 +354,7 @@ def run_playbook_with_agy(
             trace_log_path=trace_path,
             driver_cmd=driver_cmd or _default_rocky_driver_cmd(),
             no_auto_otp=no_auto_otp,
+            login_started_epoch=login_started_epoch,
         )
 
         if on_progress:

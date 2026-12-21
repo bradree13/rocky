@@ -17,7 +17,7 @@ from .device import AndroidDevice, UiNode
 from .login_recipe import FieldSlot
 from .otp.base import OtpFetchError
 from .otp.tablet_app import OnTabletOtpProvider
-from .playbook import DriverTraceEvent, append_driver_trace
+from .playbook import DriverTraceEvent, append_driver_trace, load_driver_trace
 from .profiles import RockyUserConfig
 from .secrets import SecretStore
 from .selectors import Locator, SelectorChain
@@ -436,9 +436,22 @@ class RockyTabletDriver:
             if s_node is not None:
                 submit_chain = node_to_selector_chain(s_node, clickable_only=True)
 
-        # Look back 25s by default in case OTP arrived right after Send Code was tapped
-        req_ts = since_epoch if since_epoch is not None else (time.time() - 25.0)
-        requested_at = datetime.fromtimestamp(req_ts, tz=timezone.utc)
+        # Strict post-login-start timestamp: use explicit --since-epoch (login start on tablet clock),
+        # else the earliest event in this login run's trace_log, else current tablet time (ZERO lookback).
+        if since_epoch is not None:
+            req_ts = float(since_epoch)
+        else:
+            req_ts = None
+            if self.trace_log and self.trace_log.exists():
+                try:
+                    evts = load_driver_trace(self.trace_log)
+                    if evts:
+                        req_ts = datetime.fromisoformat(evts[0].ts).timestamp()
+                except Exception:
+                    req_ts = None
+            if req_ts is None:
+                req_ts = self.dev.tablet_epoch_seconds() if hasattr(self.dev, "tablet_epoch_seconds") else time.time()
+        requested_at = datetime.fromtimestamp(req_ts).astimezone()
         provider = OnTabletOtpProvider(
             self.dev,
             helper_package=helper_package,

@@ -460,6 +460,7 @@ def cmd_driver_fetch_otp(
     submit_desc: str | None = typer.Option(None, "--submit-desc", help="Verify button content-desc"),
     submit_text: str | None = typer.Option(None, "--submit-text", help="Verify button text"),
     timeout: float = typer.Option(90.0, "--timeout", help="OTP wait timeout in seconds"),
+    since_epoch: float | None = typer.Option(None, "--since-epoch", help="Reject OTPs older than this Unix epoch timestamp (login start)"),
     trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
 ) -> None:
     """Fetch OTP 100% on-tablet (Notification Shade -> Helper App) and enter/submit it."""
@@ -475,6 +476,7 @@ def cmd_driver_fetch_otp(
             submit_desc=submit_desc,
             submit_text=submit_text,
             timeout_s=timeout,
+            since_epoch=since_epoch,
         )
     )
 

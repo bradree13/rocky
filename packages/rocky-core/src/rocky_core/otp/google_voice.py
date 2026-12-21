@@ -71,7 +71,7 @@ class GoogleVoiceOtpProvider:
             ts_str = str(ts) if ts is not None else None
             if not self._sender_matches(sender, preview):
                 continue
-            if not is_timestamp_fresh(ts_str, requested_at):
+            if not is_timestamp_fresh(ts_str, requested_at, skew_seconds=0, allow_missing=False):
                 continue
             code = extract_otp_code(
                 preview,

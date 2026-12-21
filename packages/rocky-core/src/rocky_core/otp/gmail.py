@@ -120,7 +120,7 @@ class GmailOtpProvider:
         timeout_seconds: int = 120,
         poll_interval_seconds: float = 3.0,
     ) -> OtpCode:
-        since_ms = int(requested_at.timestamp() * 1000) - 5_000
+        since_ms = int(requested_at.timestamp() * 1000)
         deadline = time.monotonic() + timeout_seconds
         while True:
             found = self.fetch_latest_once(since_epoch_ms=since_ms)

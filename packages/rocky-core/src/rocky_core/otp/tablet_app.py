@@ -3,6 +3,14 @@
 Zero desktop OAuth or cloud API setup required. Works with any email, SMS, messaging,
 or authenticator app installed on the Android tablet (Gmail, Google Voice, Outlook,
 Google Messages, Samsung Messages, Authenticator, etc.).
+
+Strict Post-Login-Start Freshness Guarantee:
+- Stage A (Notification Shade): strictly requires `mUpdateTimeMs` / `mCreationTimeMs` >= `login_started_at`
+  (zero backwards grace slop; undated records rejected).
+- Stage B (Direct Helper App UI): pull-to-refreshes inbox, rejects any inbox row or opened thread
+  whose UI timestamp (`16:36`, `4:36 PM`, `Just now`, `2 min ago`, `Yesterday`, etc.) is older than
+  `login_started_at`, scrolls to the bottom of multi-message threads (Gmail / Google Voice), and
+  always extracts the NEWEST (bottom-most) code.
 """
 
 from __future__ import annotations
@@ -16,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from ..device import AndroidDevice, UiNode
+from ..time_utils import has_fresh_ui_timestamp
 from ..viewport import ViewportMetrics, app_nodes, sort_visual
 from .base import DEFAULT_OTP_PATTERNS, OtpCode, OtpFetchError, extract_otp_code
 
@@ -39,6 +48,16 @@ KNOWN_HELPER_APP_LABELS: dict[str, str] = {
     "me.proton.android.mail": "Proton Mail (on tablet)",
 }
 
+# TOTP authenticator apps show live rotating codes without message timestamps.
+TOTP_HELPER_PACKAGES: frozenset[str] = frozenset(
+    {
+        "com.google.android.apps.authenticator2",
+        "com.authy.authy",
+        "com.azure.authenticator",
+        "com.duosecurity.duomobile",
+    }
+)
+
 
 def friendly_helper_name(package_name: str) -> str:
     return KNOWN_HELPER_APP_LABELS.get(package_name, f"{package_name} (on tablet)")
@@ -56,7 +75,7 @@ class NotificationEntry:
 
 
 def parse_notification_records(dumpsys_output: str) -> list[NotificationEntry]:
-    """Parse Android 16 `dumpsys notification --noredact` into structured records."""
+    """Parse Android 16 `dumpsys notification --noredact` into structured records (newest first)."""
     entries: list[NotificationEntry] = []
     for block in NOTIF_RECORD_SPLIT_RE.split(dumpsys_output or ""):
         m_pkg = NOTIF_PKG_RE.search(block)
@@ -79,7 +98,7 @@ def parse_notification_records(dumpsys_output: str) -> list[NotificationEntry]:
 
 
 class OnTabletOtpProvider:
-    """Fetches verification codes 100% on-tablet: Notification Shade first, direct Helper App fallback."""
+    """Fetches fresh post-login-start OTP codes 100% on-tablet: Notification Shade -> Direct Helper App."""
 
     def __init__(
         self,
@@ -110,13 +129,17 @@ class OnTabletOtpProvider:
         low = text.lower()
         return any(h in low for h in self.keyword_hints)
 
+    def _is_totp_app(self) -> bool:
+        return self.helper_package in TOTP_HELPER_PACKAGES
+
     def _check_notification_shade(self, *, since_epoch_ms: int) -> OtpCode | None:
-        """Stage A: Read fresh notifications from helper_package without switching apps."""
+        """Stage A: Read fresh notifications from helper_package strictly at/after login start."""
         out = self.device.shell("dumpsys notification --noredact")
         for rec in parse_notification_records(out):
             if self.helper_package and rec.package != self.helper_package:
                 continue
-            if rec.updated_ms and rec.updated_ms < since_epoch_ms:
+            # Strictly require a valid timestamp >= login start!
+            if not rec.updated_ms or rec.updated_ms < since_epoch_ms:
                 continue
             blob = rec.combined_text
             if not self._matches_hints(blob):
@@ -124,7 +147,7 @@ class OnTabletOtpProvider:
             code = extract_otp_code(
                 blob,
                 patterns=self.patterns,
-                require_keyword_for_bare_digits=True,
+                require_keyword_for_bare_digits=not bool(self.keyword_hints),
             )
             if code:
                 return OtpCode(
@@ -132,34 +155,97 @@ class OnTabletOtpProvider:
                     source=f"tablet_notification:{rec.package}",
                     sender=rec.package,
                     raw_message=blob[:300],
+                    timestamp=str(rec.updated_ms),
                 )
         return None
 
-    def _extract_code_from_nodes(self, nodes: Sequence[UiNode]) -> str | None:
-        anodes = sort_visual(app_nodes(nodes, self.helper_package))
-        texts = [n.label for n in anodes if n.label]
-        # 1. Check individual matching lines first (highest precision)
-        for txt in texts:
-            if self.keyword_hints and not self._matches_hints(txt):
+    def _row_blob(self, row: UiNode, anodes: Sequence[UiNode]) -> str:
+        rx1, ry1, rx2, ry2 = row.bounds
+        parts: list[str] = []
+        if row.label:
+            parts.append(row.label)
+        for n in anodes:
+            if not n.label:
                 continue
+            if (
+                n.bounds[0] >= rx1 - 8
+                and n.bounds[1] >= ry1 - 8
+                and n.bounds[2] <= rx2 + 8
+                and n.bounds[3] <= ry2 + 8
+            ):
+                if n.label not in parts:
+                    parts.append(n.label)
+        return " | ".join(parts)
+
+    def _extract_newest_code_from_thread(
+        self,
+        nodes: Sequence[UiNode],
+        *,
+        requested_at: datetime,
+        row_was_fresh: bool = False,
+    ) -> str | None:
+        """Scan an opened email/SMS thread bottom-to-top so we ONLY return a fresh, newest code."""
+        anodes = sort_visual(app_nodes(nodes, self.helper_package))
+        if not anodes:
+            return None
+
+        # Collect text labels in visual order (top -> bottom)
+        labeled = [n.label for n in anodes if n.label]
+        if not labeled:
+            return None
+
+        # For non-TOTP messaging/email apps, verify freshness against requested_at!
+        if not self._is_totp_app():
+            # Inspect timestamps from bottom (newest message) upward
+            newest_ts_fresh: bool | None = None
+            for lbl in reversed(labeled):
+                status = has_fresh_ui_timestamp(lbl, requested_at)
+                if status is not None:
+                    newest_ts_fresh = status
+                    break
+            if newest_ts_fresh is False:
+                # Even the newest message in this thread predates login start!
+                return None
+            if newest_ts_fresh is None and not row_was_fresh:
+                # No timestamp anywhere in inbox row or thread -> refuse stale undated content
+                return None
+
+        # Walk BOTTOM-TO-TOP (newest message first) so stacked Gmail/SMS threads return the LATEST code!
+        for lbl in reversed(labeled):
             code = extract_otp_code(
-                txt,
+                lbl,
                 patterns=self.patterns,
-                require_keyword_for_bare_digits=True,
+                require_keyword_for_bare_digits=not self._is_totp_app(),
             )
             if code:
                 return code
-        # 2. Check joined screen text (handles multi-line emails where "login code" and "123456" are separate TextViews)
-        joined = "\n".join(texts)
-        if not self.keyword_hints or self._matches_hints(joined):
-            return extract_otp_code(
-                joined,
-                patterns=self.patterns,
-                require_keyword_for_bare_digits=True,
-            )
+
+        # Fallback: check bottom half combined (in case label/code are split across adjacent TextViews)
+        bottom_slice = labeled[max(0, len(labeled) - 12) :]
+        bottom_blob = " | ".join(bottom_slice)
+        if self._matches_hints(" | ".join(labeled)):
+            # Find ALL matching codes and pick the LAST (bottom-most / newest) one
+            for idx, pattern in enumerate(self.patterns):
+                is_last_bare = idx == len(self.patterns) - 1 and not self._is_totp_app()
+                if is_last_bare:
+                    low = bottom_blob.lower()
+                    if not any(kw in low for kw in ("code", "verify", "security", "otp", "passcode", "login")):
+                        continue
+                matches = list(pattern.finditer(bottom_blob))
+                if matches:
+                    return matches[-1].group(1)
         return None
 
-    def _find_top_matching_message_row(self, nodes: Sequence[UiNode]) -> UiNode | None:
+    def _find_fresh_matching_rows(
+        self,
+        nodes: Sequence[UiNode],
+        *,
+        requested_at: datetime,
+    ) -> list[tuple[UiNode, str, bool]]:
+        """Return candidate clickable inbox/conversation rows that are NOT stale vs requested_at.
+
+        Each tuple is `(row_node, row_blob, has_explicit_fresh_timestamp)`.
+        """
         anodes = app_nodes(nodes, self.helper_package)
         vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
         rows = [
@@ -171,53 +257,126 @@ class OnTabletOtpProvider:
             and n.height >= 48
             and vp.in_content_y(n, bottom_pad=4)
         ]
-        # First prefer a row whose visible text/desc matches our sender/app keyword hints
-        if self.keyword_hints:
-            for row in rows:
-                rx1, ry1, rx2, ry2 = row.bounds
-                row_blob = " ".join(
-                    n.label
-                    for n in anodes
-                    if n.label
-                    and n.bounds[0] >= rx1 - 8
-                    and n.bounds[1] >= ry1 - 8
-                    and n.bounds[2] <= rx2 + 8
-                    and n.bounds[3] <= ry2 + 8
-                )
-                if self._matches_hints(row_blob):
-                    return row
-        return rows[0] if rows else None
 
-    def _check_helper_app_ui(self) -> OtpCode | None:
-        """Stage B: Launch helper_package directly, read newest code, and return to target_package."""
-        self._emit(f"  Opening {friendly_helper_name(self.helper_package)} directly on tablet to check for code...")
+        fresh_hint_matches: list[tuple[UiNode, str, bool]] = []
+        undated_hint_matches: list[tuple[UiNode, str, bool]] = []
+        fresh_other: list[tuple[UiNode, str, bool]] = []
+
+        for row in rows:
+            blob = self._row_blob(row, anodes)
+            ts_status = has_fresh_ui_timestamp(blob, requested_at)
+            # Immediately skip any inbox row whose timestamp is strictly BEFORE login started!
+            if ts_status is False:
+                continue
+
+            is_match = self._matches_hints(blob)
+            if ts_status is True:
+                if is_match:
+                    fresh_hint_matches.append((row, blob, True))
+                elif not self.keyword_hints:
+                    fresh_other.append((row, blob, True))
+            else:
+                # No timestamp in inbox row itself -> only consider if hints match (thread will verify timestamp)
+                if is_match:
+                    undated_hint_matches.append((row, blob, False))
+
+        return fresh_hint_matches or fresh_other or undated_hint_matches
+
+    def _pull_to_refresh(self, nodes: Sequence[UiNode]) -> None:
+        """Gently pull down the inbox list so Gmail / Google Voice syncs the latest message."""
+        if self._is_totp_app():
+            return
+        try:
+            anodes = app_nodes(nodes, self.helper_package)
+            vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
+            cx = vp.screen_width // 2
+            y1 = max(vp.top_y + 80, int(vp.screen_height * 0.24))
+            y2 = min(vp.bottom_y - 80, int(vp.screen_height * 0.62))
+            if y2 > y1 + 100 and hasattr(self.device, "swipe"):
+                self.device.swipe(cx, y1, cx, y2, duration=0.35)
+                time.sleep(1.2)
+        except Exception:
+            pass
+
+    def _scroll_thread_to_bottom(self, nodes: Sequence[UiNode]) -> None:
+        """Scroll downward in an opened Gmail/SMS thread so the newest message at bottom is visible."""
+        if self._is_totp_app():
+            return
+        try:
+            anodes = app_nodes(nodes, self.helper_package)
+            vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
+            cx = vp.screen_width // 2
+            y_start = min(vp.bottom_y - 100, int(vp.screen_height * 0.78))
+            y_end = max(vp.top_y + 100, int(vp.screen_height * 0.25))
+            if y_start > y_end + 100 and hasattr(self.device, "swipe"):
+                self.device.swipe(cx, y_start, cx, y_end, duration=0.30)
+                time.sleep(0.8)
+        except Exception:
+            pass
+
+    def _check_helper_app_ui(self, *, requested_at: datetime) -> OtpCode | None:
+        """Stage B: Launch helper_package, refresh, inspect ONLY fresh messages after login start, return."""
+        self._emit(
+            f"  Opening {friendly_helper_name(self.helper_package)} directly on tablet to check for fresh code..."
+        )
         opened_row = False
         try:
-            self.device.launch_app(self.helper_package, stop_first=False, wait=2.0)
+            self.device.launch_app(self.helper_package, stop_first=False, wait=1.8)
             nodes = self.device.dump_nodes()
 
-            # Check if code is already visible in inbox/thread preview or authenticator list
-            code = self._extract_code_from_nodes(nodes)
+            # Pull-to-refresh inbox so Gmail / Google Voice fetches the newest message
+            self._pull_to_refresh(nodes)
+            nodes = self.device.dump_nodes()
+
+            # TOTP authenticator apps show live rotating codes directly without message rows
+            if self._is_totp_app():
+                code = self._extract_newest_code_from_thread(nodes, requested_at=requested_at, row_was_fresh=True)
+                if code:
+                    return OtpCode(code=code, source=f"tablet_app:{self.helper_package}", sender=self.helper_package)
+                return None
+
+            # Find fresh inbox/message rows matching sender/app hints
+            candidates = self._find_fresh_matching_rows(nodes, requested_at=requested_at)
+            if not candidates:
+                self._emit("  No email/message newer than login start found yet — waiting for new arrival...")
+                return None
+
+            row, row_blob, row_is_fresh = candidates[0]
+
+            # If the fresh inbox preview row ALREADY displays the full OTP code, grab it immediately!
+            if row_is_fresh:
+                preview_code = extract_otp_code(
+                    row_blob,
+                    patterns=self.patterns,
+                    require_keyword_for_bare_digits=True,
+                )
+                if preview_code:
+                    return OtpCode(
+                        code=preview_code,
+                        source=f"tablet_app:{self.helper_package}",
+                        sender=self.helper_package,
+                        raw_message=row_blob[:300],
+                    )
+
+            # Open the top fresh matching email/SMS thread, scroll to bottom (newest message), and read code
+            self.device.tap_node(row, pause=1.5)
+            opened_row = True
+            detail_nodes = self.device.dump_nodes()
+            self._scroll_thread_to_bottom(detail_nodes)
+            detail_nodes = self.device.dump_nodes()
+
+            code = self._extract_newest_code_from_thread(
+                detail_nodes,
+                requested_at=requested_at,
+                row_was_fresh=row_is_fresh,
+            )
             if code:
                 return OtpCode(
                     code=code,
                     source=f"tablet_app:{self.helper_package}",
                     sender=self.helper_package,
                 )
-
-            # Otherwise tap the top matching unread/recent email or thread row and read its body
-            row = self._find_top_matching_message_row(nodes)
-            if row is not None:
-                self.device.tap_node(row, pause=1.6)
-                opened_row = True
-                detail_nodes = self.device.dump_nodes()
-                code = self._extract_code_from_nodes(detail_nodes)
-                if code:
-                    return OtpCode(
-                        code=code,
-                        source=f"tablet_app:{self.helper_package}",
-                        sender=self.helper_package,
-                    )
+            self._emit("  Opened thread did not contain a fresh code newer than login start — waiting...")
             return None
         finally:
             if opened_row:
@@ -225,7 +384,6 @@ class OnTabletOtpProvider:
                     self.device.press_back(pause=0.5)
                 except Exception:
                     pass
-            # Always return cleanly to the target app without killing its session
             if self.target_package:
                 self.device.launch_app(self.target_package, stop_first=False, wait=1.5)
 
@@ -236,32 +394,35 @@ class OnTabletOtpProvider:
         timeout_seconds: int = 90,
         poll_interval_seconds: float = 3.0,
     ) -> OtpCode:
-        since_ms = int(requested_at.timestamp() * 1000) - 15_000
+        # Strict: ONLY accept codes arriving at or after requested_at (login start)!
+        since_ms = int(requested_at.timestamp() * 1000)
         start = time.monotonic()
         deadline = start + timeout_seconds
         last_app_check = 0.0
 
         self._emit(
-            f"  Stage A: Watching tablet notifications from {self.helper_package} (zero app-switch)..."
+            f"  Stage A: Watching tablet notifications from {self.helper_package} "
+            f"(strictly after {requested_at.strftime('%H:%M:%S')})..."
         )
         while True:
             found = self._check_notification_shade(since_epoch_ms=since_ms)
             if found is not None:
-                self._emit(f"  Found code via tablet notification shade ({found.source})!")
+                self._emit(f"  Found fresh code via tablet notification shade ({found.source})!")
                 return found
 
             elapsed = time.monotonic() - start
             # Stage B fallback after notification grace window, polling helper app at most every 12s
             if elapsed >= self.notification_grace_seconds and (time.monotonic() - last_app_check) >= 12.0:
                 last_app_check = time.monotonic()
-                found = self._check_helper_app_ui()
+                found = self._check_helper_app_ui(requested_at=requested_at)
                 if found is not None:
-                    self._emit(f"  Found code via {friendly_helper_name(self.helper_package)}!")
+                    self._emit(f"  Found fresh code via {friendly_helper_name(self.helper_package)}!")
                     return found
 
             if time.monotonic() >= deadline:
                 raise OtpFetchError(
-                    f"Timed out after {timeout_seconds}s waiting for on-tablet OTP from {self.helper_package}."
+                    f"Timed out after {timeout_seconds}s waiting for a fresh on-tablet OTP from "
+                    f"{self.helper_package} after {requested_at.strftime('%H:%M:%S')}."
                 )
             time.sleep(poll_interval_seconds)
 

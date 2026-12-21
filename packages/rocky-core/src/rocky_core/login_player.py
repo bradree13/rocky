@@ -263,7 +263,11 @@ class LoginPlayer:
             )
 
         otp_source_used: str | None = None
-        otp_requested_at = datetime.now()
+        if hasattr(self.device, "tablet_epoch_seconds"):
+            login_started_at = datetime.fromtimestamp(self.device.tablet_epoch_seconds()).astimezone()
+        else:
+            login_started_at = datetime.now().astimezone()
+        otp_requested_at = login_started_at
 
         for step in self.recipe.steps:
             self.device.dismiss_autofill_dialog()
@@ -318,7 +322,11 @@ class LoginPlayer:
                         detected_screen="profile_picker",
                         recovery_hint="Verify identity display_name in ~/.config/rocky/config.yaml.",
                     )
-                otp_requested_at = datetime.now()
+                if hasattr(self.device, "tablet_epoch_seconds"):
+                    now_tablet = datetime.fromtimestamp(self.device.tablet_epoch_seconds()).astimezone()
+                else:
+                    now_tablet = datetime.now().astimezone()
+                otp_requested_at = max(login_started_at, now_tablet)
                 self.device.tap_node(target, pause=1.5)
 
             elif step.action == "fill_and_submit":

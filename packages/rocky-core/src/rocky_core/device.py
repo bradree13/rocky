@@ -129,6 +129,16 @@ class AndroidDevice:
             return self._screen_size
         return (800, 1280)
 
+    def tablet_epoch_seconds(self) -> float:
+        """Return current Unix epoch seconds from the tablet's own clock (avoids host/tablet skew)."""
+        try:
+            out = self.shell("date +%s").strip()
+            if out.isdigit():
+                return float(int(out))
+        except Exception:
+            pass
+        return time.time()
+
     def clock_format(self) -> str:
         out = self.shell("settings get system time_12_24").strip()
         if out == "24":
