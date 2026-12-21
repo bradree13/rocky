@@ -42,7 +42,7 @@ from rocky_core.policies import DEFAULT_POLICIES_PATH, RockyPoliciesConfig, Tier
 from rocky_core.profiles import AppBindingConfig, DEFAULT_CONFIG_PATH, DeviceConfig, RockyUserConfig
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ..discovery.models import ApprovedFeature, DiscoveryGuidance, FeatureCatalog, FeaturePlan
@@ -653,6 +653,16 @@ def create_web_app(
         if html_file.is_file():
             return HTMLResponse(html_file.read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
         return HTMLResponse("<h1>Rocky Studio UI missing static/index.html</h1>", status_code=500)
+
+    async def logo_svg_asset(_request: Request) -> Response:
+        svg_file = STATIC_DIR / "rocky-logo.svg"
+        if svg_file.is_file():
+            return Response(
+                content=svg_file.read_bytes(),
+                media_type="image/svg+xml",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+        return HTMLResponse("Logo not found", status_code=404)
 
     async def api_bridges(_request: Request) -> JSONResponse:
         entries = list_library_bridges(library_dir=resolved_lib)
@@ -1581,6 +1591,9 @@ def create_web_app(
 
     routes = [
         Route("/", index_page, methods=["GET"]),
+        Route("/favicon.svg", logo_svg_asset, methods=["GET"]),
+        Route("/favicon.ico", logo_svg_asset, methods=["GET"]),
+        Route("/static/rocky-logo.svg", logo_svg_asset, methods=["GET"]),
         Route("/api/bridges", api_bridges, methods=["GET"]),
         Route("/api/bridges/{mcp_name}", api_delete_bridge, methods=["DELETE"]),
         Route("/api/bridges/{mcp_name}/sync-agy", api_sync_agy, methods=["POST"]),

@@ -412,3 +412,28 @@ def test_web_studio_index_html_js_syntax_valid() -> None:
         assert res.returncode == 0, f"JS syntax error in index.html:\n{res.stderr}"
     finally:
         tmp_js.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_web_studio_serves_mountain_logo_and_favicon(tmp_path: Path) -> None:
+    repo_root = find_repo_library_dir().parent
+    app = create_web_app(
+        repo_root=repo_root,
+        policies_path=tmp_path / "policies.yaml",
+        config_path=tmp_path / "config.yaml",
+    )
+
+    status, _, body = await _asgi_request(app, "GET", "/")
+    assert status == 200
+    html = body.decode("utf-8")
+    assert '<div class="brand-badge">R</div>' not in html
+    assert 'aria-label="Rocky Studio logo"' in html
+    assert '<link rel="icon" type="image/svg+xml"' in html
+    assert 'href="/favicon.svg"' in html
+
+    for asset_path in ("/favicon.svg", "/favicon.ico", "/static/rocky-logo.svg"):
+        st, hdrs, svg_bytes = await _asgi_request(app, "GET", asset_path)
+        assert st == 200, f"{asset_path} returned {st}"
+        assert "image/svg+xml" in hdrs.get("content-type", "")
+        assert b"<svg" in svg_bytes
+        assert b"<polygon" in svg_bytes
