@@ -34,6 +34,7 @@ def _summarize_graph_for_agy(graph: AppGraph) -> dict:
         "package_name": graph.package_name,
         "mcp_name": graph.mcp_name,
         "app_label": graph.app_label,
+        "user_guidance": graph.user_guidance.model_dump() if graph.user_guidance else None,
         "screens": [
             {
                 "screen_id": s.screen_id,
@@ -62,6 +63,7 @@ STRICT TAXONOMY RULES:
    - `tier2_commit` (runtime_tier=`tier2_gated`): External or irreversible commitments (e.g. `complete_order`, `send_message`, `book_appointment`, `request_refill`, `cancel_order`). Set `requires_show_me_once: true`.
 2. Ground EVERY feature strictly in real `screen_ids`, `nav_path`, and `anchor_ids` present in the AppGraph. Do NOT invent screens or buttons that weren't observed.
 3. Design workflow-oriented tools (5-16 cohesive features max, no 1:1 low-level click wrappers).
+   If `user_guidance` is provided (app_description + desired_features), prioritize covering every requested feature that is grounded in the observed screens/boundaries while also including other clear capabilities found in the app.
    {f'USER-REPORTED MISSING FEATURES TO INCLUDE IF OBSERVED IN GRAPH: {missing_hints}' if missing_hints else ''}
 4. Return ONLY valid JSON matching this schema (no markdown fences, no commentary, do NOT run shell commands):
 {{
@@ -215,6 +217,8 @@ def render_catalog_markdown(catalog: FeatureCatalog) -> str:
     lines = [
         f"# {catalog.app_label} — Discovered Feature Catalog",
         f"- **APK Package:** `{catalog.package_name}` | **MCP Server:** `{catalog.mcp_name}` | **Synthesized By:** `{catalog.synthesized_by}`",
+        *( [f"- **User App Description:** {catalog.user_guidance.app_description}"] if catalog.user_guidance and catalog.user_guidance.app_description else [] ),
+        *( [f"- **Requested Goals:** {', '.join(catalog.user_guidance.desired_features)}"] if catalog.user_guidance and catalog.user_guidance.desired_features else [] ),
         "",
         "## Phase A — Tier 1 (Safe Autonomous Features)",
         "",
@@ -327,6 +331,7 @@ def build_feature_catalog(
         mcp_name=graph.mcp_name,
         app_label=graph.app_label,
         synthesized_by=synthesized_by,  # type: ignore[arg-type]
+        user_guidance=graph.user_guidance,
         features=features,
     )
     out_dir.mkdir(parents=True, exist_ok=True)

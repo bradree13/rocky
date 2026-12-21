@@ -30,7 +30,7 @@ from rocky_core.viewport import app_nodes, filter_non_system_nodes
 from rocky_core.playbook import parse_login_playbook
 from rocky_core.policies import DEFAULT_POLICIES_PATH
 
-from .discovery import AppGraph, FeatureCatalog, SafeAppExplorer, build_feature_catalog
+from .discovery import AppGraph, DiscoveryGuidance, FeatureCatalog, SafeAppExplorer, build_feature_catalog
 from .interview import run_feature_review
 from .recorder import (
     PassiveWalkthroughRecorder,
@@ -632,6 +632,50 @@ def _resolve_work_dir_and_meta(
     return work_dir, pkg, mcp_name, mcp_name.replace("-", " ").title()
 
 
+
+def _collect_discovery_guidance(
+    *,
+    app_label: str,
+    disc_dir: Path,
+    about: str | None = None,
+    goals: str | None = None,
+    interactive: bool = True,
+) -> DiscoveryGuidance:
+    """Initial Step: ask the user what the app is and what features they want supported."""
+    existing_path = disc_dir / "guidance.yaml"
+    existing = DiscoveryGuidance.load(existing_path) if existing_path.is_file() else DiscoveryGuidance()
+
+    if about is not None or goals is not None or not interactive:
+        desc = (about if about is not None else existing.app_description).strip()
+        goal_list = (
+            [g.strip() for g in goals.split(",") if g.strip()]
+            if goals is not None
+            else list(existing.desired_features)
+        )
+        return DiscoveryGuidance(app_description=desc, desired_features=goal_list)
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Tell Rocky about {app_label}[/bold cyan]\n\n"
+            "Give a quick description of what this app does and what features you'd like supported.\n"
+            "Rocky will use this to guide its safe scan before reviewing every feature with you.",
+            title="Rocky Bridge — Initial App Guidance",
+        )
+    )
+    entered_desc = questionary.text(
+        f"What is {app_label}? (1-line summary, or press Enter to skip):",
+        default=existing.app_description,
+    ).ask()
+    entered_goals = questionary.text(
+        "What features or tasks would you like supported? (comma-separated, e.g. 'check orders, add to cart, view prescriptions' — Enter for all):",
+        default=", ".join(existing.desired_features),
+    ).ask()
+    return DiscoveryGuidance(
+        app_description=(entered_desc or "").strip(),
+        desired_features=[g.strip() for g in (entered_goals or "").split(",") if g.strip()],
+    )
+
+
 @app.command("explore")
 def cmd_explore(
     app_ref: str | None = typer.Argument(
@@ -643,6 +687,9 @@ def cmd_explore(
     max_depth: int = typer.Option(2, "--max-depth", help="Maximum read-only navigation depth"),
     max_taps: int = typer.Option(22, "--max-taps", help="Maximum safe read-only taps"),
     ensure_login: bool = typer.Option(False, "--ensure-login", help="Replay login.md before exploring"),
+    about: str | None = typer.Option(None, "--about", "--app-description", help="Short description of what this app does"),
+    goals: str | None = typer.Option(None, "--goals", "--want", help="Comma-separated features you want supported"),
+    no_prompt: bool = typer.Option(False, "--no-prompt", help="Skip initial guidance prompts"),
     rescan: str | None = typer.Option(None, "--rescan", help="Comma-separated missing feature hints for a targeted safe rescan"),
     no_agent: bool = typer.Option(False, "--no-agent", help="Catalog features offline without Antigravity"),
     model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
@@ -684,6 +731,13 @@ def cmd_explore(
     redactor = LocalPhiRedactor(known_names=known_names)
     dev = AndroidDevice(package_name=pkg, serial=report.selected_serial)
     disc_dir = work_dir / "discovery"
+    guidance = _collect_discovery_guidance(
+        app_label=app_label,
+        disc_dir=disc_dir,
+        about=about,
+        goals=goals,
+        interactive=(not no_prompt and not rescan),
+    )
 
     console.print(
         Panel.fit(
@@ -701,6 +755,7 @@ def cmd_explore(
         app_label=app_label,
         out_dir=disc_dir,
         redactor=redactor,
+        guidance=guidance,
         max_screens=max_screens,
         max_depth=max_depth,
         max_taps=max_taps,
@@ -837,6 +892,9 @@ def cmd_discover(
     max_depth: int = typer.Option(2, "--max-depth", help="Maximum read-only navigation depth"),
     max_taps: int = typer.Option(22, "--max-taps", help="Maximum safe read-only taps"),
     ensure_login: bool = typer.Option(False, "--ensure-login", help="Replay login.md before exploring"),
+    about: str | None = typer.Option(None, "--about", "--app-description", help="Short description of what this app does"),
+    goals: str | None = typer.Option(None, "--goals", "--want", help="Comma-separated features you want supported"),
+    no_prompt: bool = typer.Option(False, "--no-prompt", help="Skip initial guidance prompts"),
     record_flows: bool = typer.Option(False, "--record-flows", help="Offer Show-Me-Once flow recording for approved staging/Tier 2 features"),
     no_agent: bool = typer.Option(False, "--no-agent", help="Catalog features offline without Antigravity"),
     model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
@@ -863,6 +921,9 @@ def cmd_discover(
         max_depth=max_depth,
         max_taps=max_taps,
         ensure_login=ensure_login,
+        about=about,
+        goals=goals,
+        no_prompt=no_prompt,
         no_agent=no_agent,
         model=model,
         config_path=config_path,

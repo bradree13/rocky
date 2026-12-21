@@ -15,6 +15,36 @@ CapabilityBucket = Literal["tier1_read", "tier1_stage", "tier2_commit"]
 RuntimeTier = Literal["tier1_safe", "tier2_gated"]
 
 
+
+class DiscoveryGuidance(BaseModel):
+    """Upfront plain-English context provided by the user before Stage 2 scanning."""
+
+    app_description: str = ""
+    desired_features: list[str] = Field(default_factory=list)
+
+    def keywords(self) -> set[str]:
+        import re as _re
+        text = " ".join(self.desired_features) if self.desired_features else self.app_description
+        return {
+            tok
+            for tok in _re.findall(r"[a-z0-9]{3,}", text.lower())
+            if tok not in {"the", "and", "for", "with", "app", "this", "that", "from", "into", "want", "need", "like", "check", "view", "read", "use"}
+        }
+
+    def save(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            yaml.safe_dump(self.model_dump(exclude_none=True), sort_keys=False, allow_unicode=False),
+            encoding="utf-8",
+        )
+        return path
+
+    @classmethod
+    def load(cls, path: Path) -> DiscoveryGuidance:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return cls.model_validate(raw) if isinstance(raw, dict) else cls()
+
+
 class DiscoveredElement(BaseModel):
     """Redacted interactive element captured during safe discovery."""
 
@@ -86,6 +116,7 @@ class AppGraph(BaseModel):
     blocked_staging_count: int = 0
     blocked_commit_count: int = 0
     external_escapes_recovered: int = 0
+    user_guidance: DiscoveryGuidance | None = None
     rescan_hints: list[str] = Field(default_factory=list)
 
     def save(self, path: Path) -> Path:
@@ -124,6 +155,7 @@ class FeatureCatalog(BaseModel):
     mcp_name: str
     app_label: str
     synthesized_by: Literal["antigravity", "deterministic"] = "deterministic"
+    user_guidance: DiscoveryGuidance | None = None
     features: list[FeatureCandidate] = Field(default_factory=list)
 
     def save(self, path: Path) -> Path:

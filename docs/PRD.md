@@ -119,6 +119,9 @@ Heuristic XML-diff compilers occasionally mis-infer edge cases (such as toggling
 
 ### Stage 3 — Feature-by-Feature Review
 
+
+> **Initial User Guidance Step (Before Stage 2 Scanning):** Before scanning the app, Rocky asks two quick plain-English questions—*(1) What is this app?* and *(2) What features or tasks would you like supported?*—saved to `discovery/guidance.yaml` and `AppGraph.user_guidance`. The safe explorer prioritizes matching UI paths first during the read-only scan, and the feature cataloger grounds the user's stated goals directly in the discovered screens before entering the missing-feature rescan loop and 3-state permission review.
+
 > **Missing-Feature Guided Rescan & 3-State Agent Permissions (Stage 2 & Stage 3):** After initial safe discovery, Rocky asks if any expected features are missing and runs a targeted safe rescan (`rescan_for_features` — prioritizing keyword matches, More/Menu drawers, and below-the-fold scrolling under the Discovery Firewall) to add them to the catalog. During review, the user assigns **every** discovered feature one of 3 explicit agent permission states persisted to `~/.config/rocky/policies.yaml` and `feature_plan.yaml`: **(1) Auto-approved for agent control**, **(2) Requires human approval** (*prior* with limits or *during* live operation), or **(3) Forbidden for any agent to use** (never generated & hard-denied server-side).
  & Two-Tier Approval
 Rocky presents every discovered feature to the user clearly, grouped into **Tier 1 (Safe Autonomous)** and **Tier 2 (Human-Gated / Pre-Approved)**, and asks whether to implement each one:

@@ -650,3 +650,87 @@ def test_missing_feature_rescan_discovers_hidden_menu_feature_and_merges_catalog
     # Firewall MUST still block Delete Account and Pay Now during rescan!
     assert "Delete Account" not in dev.tapped
     assert "Pay Now" not in dev.tapped
+
+
+def test_initial_user_guidance_prioritizes_desired_features_during_scan(tmp_path: Path) -> None:
+    """Upfront DiscoveryGuidance focuses initial safe exploration on user-requested goals and persists to catalog."""
+    from rocky_builder.discovery import DiscoveryGuidance
+
+    class _GuidedApp:
+        def __init__(self) -> None:
+            self.active_pkg = PKG
+            self.screen = "home"
+            self.tapped_order: list[str] = []
+
+        def wake_screen(self) -> None:
+            return None
+
+        def current_app(self) -> tuple[str | None, str | None]:
+            return self.active_pkg, f".{self.screen}"
+
+        def launch_app(self, pkg: str | None = None, *, stop_first: bool = False, wait: float = 0.0) -> None:
+            del stop_first, wait
+            self.active_pkg = pkg or PKG
+
+        def press_back(self, pause: float = 0.0) -> None:
+            del pause
+            self.screen = "home"
+
+        def tap_node(self, node: UiNode, pause: float = 0.0) -> None:
+            del pause
+            lbl = (node.content_desc or node.text or node.short_id).strip()
+            self.tapped_order.append(lbl)
+            low = lbl.lower()
+            if "lab" in low:
+                self.screen = "labs"
+            elif "news" in low:
+                self.screen = "news"
+            elif "about" in low:
+                self.screen = "about"
+
+        def dump_xml(self) -> str:
+            if self.screen == "home":
+                return _xml_doc(
+                    _xnode(rid="hdr_home", text="Clinic Portal", bounds="[40,80][760,140]")
+                    + _xnode(rid="btn_news", text="Health News", clickable=True, bounds="[40,220][760,300]")
+                    + _xnode(rid="btn_about", text="About Clinic", clickable=True, bounds="[40,320][760,400]")
+                    + _xnode(rid="btn_labs", text="Lab Results", clickable=True, bounds="[40,420][760,500]")
+                    + _xnode(rid="btn_pay", text="Pay Bill", clickable=True, bounds="[40,520][760,600]")
+                )
+            return _xml_doc(
+                _xnode(rid=f"hdr_{self.screen}", text=self.screen.title(), bounds="[40,80][760,140]")
+                + _xnode(rid=f"body_{self.screen}", text=f"Details for {self.screen}", bounds="[40,220][760,300]")
+            )
+
+        def dump_nodes(self) -> list[UiNode]:
+            return parse_hierarchy(self.dump_xml())
+
+    guidance = DiscoveryGuidance(
+        app_description="Healthcare clinic portal for checking lab results and bills",
+        desired_features=["lab results", "billing"],
+    )
+    dev = _GuidedApp()
+    disc_dir = tmp_path / "discovery"
+    explorer = SafeAppExplorer(
+        dev,  # type: ignore[arg-type]
+        package_name=PKG,
+        mcp_name="clinic-portal",
+        app_label="Clinic Portal",
+        out_dir=disc_dir,
+        guidance=guidance,
+        max_screens=3,
+        max_depth=1,
+        max_taps=2,  # Tight tap budget: MUST hit 'Lab Results' FIRST because of user guidance!
+        step_pause=0.0,
+    )
+    graph = explorer.explore()
+    assert dev.tapped_order[0] == "Lab Results"
+    assert "Pay Bill" not in dev.tapped_order  # Firewall still hard-blocks commitment!
+    assert (disc_dir / "guidance.yaml").is_file()
+    assert graph.user_guidance is not None
+    assert graph.user_guidance.desired_features == ["lab results", "billing"]
+
+    catalog, cat_md = build_feature_catalog(graph, out_dir=disc_dir, use_agy=False)
+    md_text = cat_md.read_text(encoding="utf-8")
+    assert "Healthcare clinic portal" in md_text
+    assert "lab results" in md_text

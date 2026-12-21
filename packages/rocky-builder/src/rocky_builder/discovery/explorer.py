@@ -28,6 +28,7 @@ from .models import (
     DiscoveredEdge,
     DiscoveredElement,
     DiscoveredScreen,
+    DiscoveryGuidance,
 )
 
 ProgressCallback = Callable[[str], None]
@@ -92,6 +93,7 @@ class SafeAppExplorer:
         app_label: str,
         out_dir: Path,
         redactor: LocalPhiRedactor | None = None,
+        guidance: DiscoveryGuidance | None = None,
         max_screens: int = 16,
         max_depth: int = 2,
         max_taps: int = 24,
@@ -105,6 +107,8 @@ class SafeAppExplorer:
         self.out_dir = out_dir
         self.fixtures_dir = out_dir / "fixtures"
         self.redactor = redactor or LocalPhiRedactor()
+        self.guidance = guidance
+        self._goal_keywords = guidance.keywords() if guidance else set()
         self.firewall = DiscoveryFirewall(target_package=package_name)
         self.max_screens = max_screens
         self.max_depth = max_depth
@@ -225,20 +229,25 @@ class SafeAppExplorer:
                 if low_lbl in BACK_NAV_LABELS:
                     continue
                 low_id = sid.lower()
-                # Priority 0: Bottom/top navigation tabs & drawer items
+                hay = f"{low_lbl} {low_id}"
+                # Priority 0: Direct match to user's upfront desired features!
+                is_goal_hit = bool(self._goal_keywords and any(kw in hay for kw in self._goal_keywords))
+                # Priority 1: Bottom/top navigation tabs & drawer items
                 is_nav = (
                     any(h in low_id for h in NAV_CHROME_HINTS)
                     or n.bounds[1] >= int(vp.screen_height * 0.85)
                 )
-                # Priority 1: Read-only disclosure chevrons ("View all", "See all", "View details")
+                # Priority 2: Read-only disclosure chevrons ("View all", "See all", "View details")
                 is_disclosure = any(h in low_lbl for h in DISCLOSURE_HINTS)
-                if is_nav:
+                if is_goal_hit:
                     safe_targets.append((n, 0))
-                elif is_disclosure:
+                elif is_nav:
                     safe_targets.append((n, 1))
-                elif depth < self.max_depth and card_drilldowns_queued < 2:
-                    # Priority 2: At most 2 representative content cards/buttons per screen
+                elif is_disclosure:
                     safe_targets.append((n, 2))
+                elif depth < self.max_depth and card_drilldowns_queued < 2:
+                    # Priority 3: At most 2 representative content cards/buttons per screen
+                    safe_targets.append((n, 3))
                     card_drilldowns_queued += 1
 
         safe_targets.sort(key=lambda pair: pair[1])
@@ -410,22 +419,26 @@ class SafeAppExplorer:
                 )
 
                 # Recurse one level deeper for safe disclosure / detail screens (not re-tapping root tabs)
-                non_tab_children = [(n, p) for n, p in child_targets if p > 0]
+                non_tab_children = [(n, p) for n, p in child_targets if p != 1]
                 if non_tab_children and depth + 1 < self.max_depth:
                     _explore_from(new_screen, non_tab_children, depth + 1)
 
                 # If this wasn't a top-level tab switch, navigate back to parent cleanly
-                if prio > 0:
+                if prio != 1:
                     self.device.press_back(pause=self.step_pause)
                     if self._return_to_package():
                         escapes_recovered += 1
 
         _explore_from(root_screen, root_targets, depth=0)
 
+        if self.guidance is not None:
+            self.guidance.save(self.out_dir / "guidance.yaml")
+
         graph = AppGraph(
             package_name=self.package_name,
             mcp_name=self.mcp_name,
             app_label=self.app_label,
+            user_guidance=self.guidance,
             screens=screens,
             edges=edges,
             staging_boundaries=all_staging,
