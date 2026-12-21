@@ -27,6 +27,11 @@ from rocky_core.profiles import (
 )
 from rocky_core.viewport import app_nodes, filter_non_system_nodes
 
+from rocky_core.playbook import parse_login_playbook
+from rocky_core.policies import DEFAULT_POLICIES_PATH
+
+from .discovery import FeatureCatalog, SafeAppExplorer, build_feature_catalog
+from .interview import run_feature_review
 from .recorder import (
     PassiveWalkthroughRecorder,
     get_login_pattern,
@@ -571,6 +576,261 @@ def cmd_driver_wait(
     """Pause briefly while a screen loads."""
     drv = RockyTabletDriver(serial=target, trace_log=trace_log)
     _emit_driver_json(drv.wait(seconds=seconds))
+
+
+
+
+def _resolve_work_dir_and_meta(
+    app_ref: str | None,
+    *,
+    foreground_pkg: str | None,
+    cfg: RockyUserConfig,
+) -> tuple[Path, str, str, str]:
+    """Resolve `(work_dir, package_name, mcp_name, app_label)` from a path, APK name, or foreground app."""
+    if app_ref:
+        p = Path(app_ref)
+        if p.exists():
+            work_dir = p.parent if p.is_file() else p
+            md = work_dir / "login.md"
+            if md.exists():
+                pb = parse_login_playbook(md)
+                return work_dir, pb.meta.package_name, pb.meta.mcp_name or pb.meta.slug, pb.meta.app_label
+            pkg = work_dir.name
+            binding = cfg.apps.get(pkg)
+            mcp_name = (binding.mcp_name if binding and binding.mcp_name else None) or pkg.rsplit(".", 1)[-1]
+            return work_dir, pkg, mcp_name, mcp_name.replace("-", " ").title()
+        # Treat app_ref as APK package name or mcp_name
+        candidate_dir = Path.cwd() / ".rocky-work" / app_ref
+        if candidate_dir.exists():
+            md = candidate_dir / "login.md"
+            if md.exists():
+                pb = parse_login_playbook(md)
+                return candidate_dir, pb.meta.package_name, pb.meta.mcp_name or pb.meta.slug, pb.meta.app_label
+        # Check config.yaml by APK or mcp_name
+        if app_ref in cfg.apps:
+            binding = cfg.apps[app_ref]
+            pkg = binding.package_name or app_ref
+            mcp_name = binding.mcp_name or pkg.rsplit(".", 1)[-1]
+            return Path.cwd() / ".rocky-work" / pkg, pkg, mcp_name, mcp_name.replace("-", " ").title()
+        for apk_key, binding in cfg.apps.items():
+            if binding.mcp_name == app_ref:
+                pkg = binding.package_name or apk_key
+                return Path.cwd() / ".rocky-work" / pkg, pkg, app_ref, app_ref.replace("-", " ").title()
+        # Fall back to treating app_ref directly as APK package name
+        pkg = app_ref
+        mcp_name = pkg.rsplit(".", 1)[-1]
+        return Path.cwd() / ".rocky-work" / pkg, pkg, mcp_name, mcp_name.replace("-", " ").title()
+
+    pkg = foreground_pkg or "unknown"
+    work_dir = Path.cwd() / ".rocky-work" / pkg
+    md = work_dir / "login.md"
+    if md.exists():
+        pb = parse_login_playbook(md)
+        return work_dir, pb.meta.package_name, pb.meta.mcp_name or pb.meta.slug, pb.meta.app_label
+    binding = cfg.apps.get(pkg)
+    mcp_name = (binding.mcp_name if binding and binding.mcp_name else None) or pkg.rsplit(".", 1)[-1]
+    return work_dir, pkg, mcp_name, mcp_name.replace("-", " ").title()
+
+
+@app.command("explore")
+def cmd_explore(
+    app_ref: str | None = typer.Argument(
+        None,
+        help="APK package name, MCP server name, or .rocky-work/<apk> path (auto-detects foreground app if omitted)",
+    ),
+    target: str | None = typer.Option(None, "--target", help="USB serial or Wi-Fi host:port"),
+    max_screens: int = typer.Option(14, "--max-screens", help="Maximum unique screens to discover"),
+    max_depth: int = typer.Option(2, "--max-depth", help="Maximum read-only navigation depth"),
+    max_taps: int = typer.Option(22, "--max-taps", help="Maximum safe read-only taps"),
+    ensure_login: bool = typer.Option(False, "--ensure-login", help="Replay login.md before exploring"),
+    no_agent: bool = typer.Option(False, "--no-agent", help="Catalog features offline without Antigravity"),
+    model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+) -> None:
+    """Stage 2: Autonomous safe read-only app discovery crawler + Two-Tier feature catalog."""
+    cfg = RockyUserConfig.load(config_path)
+    resolved_target = _resolve_target_serial(target, cfg)
+    report = run_adb_doctor(target=resolved_target, auto_fix=True)
+    if not report.ok or not report.selected_serial:
+        err_console.print(f"[red]Stage 0 ADB Doctor failed ({report.code}):[/red] {report.message}")
+        raise typer.Exit(code=1)
+
+    work_dir, pkg, mcp_name, app_label = _resolve_work_dir_and_meta(
+        app_ref,
+        foreground_pkg=report.foreground_package,
+        cfg=cfg,
+    )
+    login_md = work_dir / "login.md"
+    if ensure_login and login_md.exists():
+        console.print(f"[cyan]Ensuring {app_label} is logged in via {login_md}...[/cyan]")
+        login_res = replay_playbook_hybrid(
+            login_md,
+            target_serial=report.selected_serial,
+            mode="auto",
+            model=model,
+            on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+        )
+        if not login_res.ok:
+            err_console.print(f"[red]Pre-discovery login failed:[/red] {login_res.message}")
+            raise typer.Exit(code=1)
+
+    known_names = [
+        n
+        for ident in cfg.identities.values()
+        for n in (ident.display_name, ident.full_name)
+        if n
+    ]
+    redactor = LocalPhiRedactor(known_names=known_names)
+    dev = AndroidDevice(package_name=pkg, serial=report.selected_serial)
+    disc_dir = work_dir / "discovery"
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Safe App Discovery: {app_label}[/bold cyan] ([dim]{pkg}[/dim] -> MCP `[bold]{mcp_name}[/bold]`)\n\n"
+            "Discovery Firewall active: [green]Read-only navigation ONLY[/green].\n"
+            "All staging buttons (Add to Cart, Save Draft) and commitment buttons (Place Order, Send, Checkout, Sign Out) are [bold red]HARD-BLOCKED[/bold red].",
+            title="Rocky Bridge — Stage 2 Autonomous Safe Explorer",
+        )
+    )
+
+    explorer = SafeAppExplorer(
+        dev,
+        package_name=pkg,
+        mcp_name=mcp_name,
+        app_label=app_label,
+        out_dir=disc_dir,
+        redactor=redactor,
+        max_screens=max_screens,
+        max_depth=max_depth,
+        max_taps=max_taps,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
+    graph = explorer.explore()
+
+    catalog, cat_md = build_feature_catalog(
+        graph,
+        out_dir=disc_dir,
+        use_agy=not no_agent,
+        model=model,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
+
+    t1_cnt = sum(1 for f in catalog.features if f.runtime_tier == "tier1_safe")
+    t2_cnt = sum(1 for f in catalog.features if f.runtime_tier == "tier2_gated")
+    console.print(
+        f"\n[bold green]Discovery complete![/bold green] "
+        f"screens={len(graph.screens)}, safe_taps={graph.taps_executed}, "
+        f"blocked_staging={graph.blocked_staging_count}, blocked_commit={graph.blocked_commit_count}"
+    )
+    console.print(
+        f"[bold cyan]Cataloged {len(catalog.features)} feature(s)[/bold cyan] "
+        f"(Tier 1 Safe: {t1_cnt}, Tier 2 Gated: {t2_cnt}) -> [dim]{cat_md}[/dim]\n"
+        f"[dim]Next: review & approve features with:[/dim] [cyan]uv run rocky review {work_dir}[/cyan]"
+    )
+
+
+@app.command("review")
+def cmd_review(
+    app_ref: str = typer.Argument(..., help="APK package name, MCP server name, or .rocky-work/<apk> path"),
+    target: str | None = typer.Option(None, "--target", help="Optional ADB target (needed only if recording Show-Me-Once flows)"),
+    record_flows: bool = typer.Option(False, "--record-flows", help="Offer Show-Me-Once flow recording for approved staging/Tier 2 features"),
+    non_interactive: bool = typer.Option(False, "--non-interactive", help="Auto-approve Tier 1 and skip Tier 2 without prompts"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+    policies_path: Path = typer.Option(DEFAULT_POLICIES_PATH, "--policies", help="Path to local Tier 2 policies.yaml"),
+) -> None:
+    """Stage 3: Feature-by-feature Two-Tier Approval CLI (Tier 1 Safe vs. Tier 2 Human-Gated/Pre-Approved)."""
+    cfg = RockyUserConfig.load(config_path)
+    work_dir, pkg, _, _ = _resolve_work_dir_and_meta(app_ref, foreground_pkg=None, cfg=cfg)
+    cat_path = work_dir / "discovery" / "catalog.json"
+    if not cat_path.is_file():
+        err_console.print(
+            f"[red]No discovery catalog found at {cat_path}.[/red] Run `uv run rocky explore {app_ref}` first."
+        )
+        raise typer.Exit(code=1)
+
+    catalog = FeatureCatalog.load(cat_path)
+    dev: AndroidDevice | None = None
+    if record_flows and not non_interactive:
+        resolved_target = _resolve_target_serial(target, cfg)
+        report = run_adb_doctor(target=resolved_target, auto_fix=True)
+        if report.ok and report.selected_serial:
+            dev = AndroidDevice(package_name=pkg, serial=report.selected_serial)
+
+    known_names = [
+        n
+        for ident in cfg.identities.values()
+        for n in (ident.display_name, ident.full_name)
+        if n
+    ]
+    plan, yaml_path, md_path = run_feature_review(
+        catalog,
+        out_dir=work_dir,
+        policies_path=policies_path,
+        device=dev,
+        redactor=LocalPhiRedactor(known_names=known_names),
+        record_flows=record_flows,
+        non_interactive=non_interactive,
+        console=console,
+    )
+    console.print(
+        f"\n[bold green]Saved Approved Feature Plan![/bold green] "
+        f"Tier 1 Safe={len(plan.tier1_features)}, Tier 2 Gated={len(plan.tier2_features)}, Skipped={len(plan.skipped_feature_ids)}"
+    )
+    console.print(f"[dim]Plan YAML: {yaml_path}[/dim]")
+    console.print(f"[dim]Readable Summary: {md_path}[/dim]")
+    if plan.tier2_features:
+        console.print(f"[dim]Local Tier 2 Policies updated at: {policies_path}[/dim]")
+
+
+@app.command("discover")
+def cmd_discover(
+    app_ref: str | None = typer.Argument(
+        None,
+        help="APK package name, MCP server name, or .rocky-work/<apk> path (auto-detects foreground app if omitted)",
+    ),
+    target: str | None = typer.Option(None, "--target", help="USB serial or Wi-Fi host:port"),
+    max_screens: int = typer.Option(14, "--max-screens", help="Maximum unique screens to discover"),
+    max_depth: int = typer.Option(2, "--max-depth", help="Maximum read-only navigation depth"),
+    max_taps: int = typer.Option(22, "--max-taps", help="Maximum safe read-only taps"),
+    ensure_login: bool = typer.Option(False, "--ensure-login", help="Replay login.md before exploring"),
+    record_flows: bool = typer.Option(False, "--record-flows", help="Offer Show-Me-Once flow recording for approved staging/Tier 2 features"),
+    no_agent: bool = typer.Option(False, "--no-agent", help="Catalog features offline without Antigravity"),
+    model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+    policies_path: Path = typer.Option(DEFAULT_POLICIES_PATH, "--policies", help="Path to local Tier 2 policies.yaml"),
+) -> None:
+    """Stages 2 + 3 combined: Safely discover app features on the tablet, then review & approve Tier 1 / Tier 2."""
+    cfg = RockyUserConfig.load(config_path)
+    resolved_target = _resolve_target_serial(target, cfg)
+    report = run_adb_doctor(target=resolved_target, auto_fix=True)
+    if not report.ok or not report.selected_serial:
+        err_console.print(f"[red]Stage 0 ADB Doctor failed ({report.code}):[/red] {report.message}")
+        raise typer.Exit(code=1)
+
+    work_dir, pkg, mcp_name, app_label = _resolve_work_dir_and_meta(
+        app_ref,
+        foreground_pkg=report.foreground_package,
+        cfg=cfg,
+    )
+    cmd_explore(
+        app_ref=str(work_dir),
+        target=report.selected_serial,
+        max_screens=max_screens,
+        max_depth=max_depth,
+        max_taps=max_taps,
+        ensure_login=ensure_login,
+        no_agent=no_agent,
+        model=model,
+        config_path=config_path,
+    )
+    cmd_review(
+        app_ref=str(work_dir),
+        target=report.selected_serial,
+        record_flows=record_flows,
+        non_interactive=False,
+        config_path=config_path,
+        policies_path=policies_path,
+    )
 
 
 @app.command("devices")

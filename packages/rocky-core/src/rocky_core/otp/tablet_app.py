@@ -396,17 +396,19 @@ class OnTabletOtpProvider:
         if has_detail_marker:
             # Return a dummy truthy indicator? No, return None here and handle via press_back below
             return UiNode(
+                package=self.helper_package,
+                class_name="",
+                resource_id="",
                 text="__press_back__",
                 content_desc="",
-                resource_id="",
-                class_name="",
-                package=self.helper_package,
-                clickable=False,
-                enabled=False,
-                checked=False,
-                focused=False,
-                password=False,
                 hint="",
+                clickable=False,
+                focusable=False,
+                focused=False,
+                enabled=False,
+                selected=False,
+                password=False,
+                scrollable=False,
                 bounds=(0, 0, 0, 0),
             )
         return None
