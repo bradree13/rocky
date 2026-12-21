@@ -1327,3 +1327,27 @@ def cmd_export_gotabot(
     console.print(
         f"[bold green]Synced {len(servers)} Rocky Bridge MCP server(s)[/bold green] into {mcp_config_path}"
     )
+
+
+@app.command("web")
+def cmd_web(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host (use 0.0.0.0 for LAN access)"),
+    port: int = typer.Option(8765, "--port", help="HTTP port for Rocky Studio web UI"),
+    open_browser: bool = typer.Option(False, "--open", help="Open Rocky Studio in your default browser"),
+    library_dir: Path | None = typer.Option(None, "--library-dir", help="Optional Rocky library/ directory"),
+) -> None:
+    """Launch Rocky Studio — local Web UI for MCP servers, onboarding phases, Markdown editing & live runs."""
+    import threading
+    import webbrowser
+    import uvicorn
+
+    from .web.server import create_web_app
+
+    url = f"http://{host if host != '0.0.0.0' else '127.0.0.1'}:{port}"
+    console.print(f"[bold cyan]Rocky Studio[/bold cyan] starting at [green]{url}[/green]")
+    console.print("[dim]Press Ctrl+C to stop.[/dim]")
+    if open_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+
+    asgi_app = create_web_app(library_dir=library_dir)
+    uvicorn.run(asgi_app, host=host, port=port, log_level="warning")

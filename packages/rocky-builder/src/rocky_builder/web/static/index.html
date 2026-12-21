@@ -1,0 +1,1474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rocky Studio — Android MCP Builder & Fleet Console</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --surface-3: #0f172a;
+      --border: #283548;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --green-dim: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-dim: rgba(251, 191, 36, 0.14);
+      --purple: #a78bfa;
+      --purple-dim: rgba(167, 139, 250, 0.16);
+      --red: #f87171;
+      --red-dim: rgba(248, 113, 113, 0.14);
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.75rem 1.5rem;
+      background: rgba(11, 17, 32, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.08rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #0ea5e9, #6366f1);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.9rem;
+      color: #fff;
+    }
+    .nav-tabs {
+      display: flex;
+      gap: 0.35rem;
+      background: var(--surface);
+      padding: 4px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+    }
+    .nav-tab {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 0.42rem 0.9rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.88rem;
+      transition: all 0.15s;
+    }
+    .nav-tab:hover { color: var(--text); }
+    .nav-tab.active {
+      background: var(--surface-2);
+      color: var(--accent);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    }
+
+    .device-bar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.83rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-green { background: var(--green-dim); color: var(--green); border-color: rgba(52,211,153,0.28); }
+    .pill-blue { background: var(--accent-dim); color: var(--accent); border-color: rgba(56,189,248,0.28); }
+    .pill-amber { background: var(--amber-dim); color: var(--amber); border-color: rgba(251,191,36,0.28); }
+    .pill-purple { background: var(--purple-dim); color: var(--purple); border-color: rgba(167,139,250,0.28); }
+    .pill-red { background: var(--red-dim); color: var(--red); border-color: rgba(248,113,113,0.28); }
+    .pill-muted { background: var(--surface-2); color: var(--text-muted); border-color: var(--border); }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+    }
+
+    input, select, textarea {
+      background: var(--surface-3);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.45rem 0.65rem;
+      font-family: inherit;
+      font-size: 0.86rem;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    button {
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.38rem;
+      padding: 0.44rem 0.85rem;
+      border-radius: 7px;
+      font-weight: 600;
+      font-size: 0.83rem;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      transition: all 0.14s;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
+    .btn-success {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: var(--green);
+    }
+    .btn-danger {
+      background: var(--red-dim);
+      border-color: rgba(248, 113, 113, 0.35);
+      color: var(--red);
+    }
+    .btn-sm { padding: 0.28rem 0.6rem; font-size: 0.78rem; }
+
+    /* Main Layout */
+    main {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 1.4rem 1.5rem 5rem;
+    }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.1rem;
+      flex-wrap: wrap;
+    }
+    .section-header h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 700;
+    }
+    .section-sub {
+      margin: 0.2rem 0 0;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    /* Cards & Grids */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.15rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .bridge-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+    }
+    .bridge-title {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      flex-wrap: wrap;
+    }
+    .bridge-title h2 { margin: 0; font-size: 1.15rem; }
+    .mono { font-family: var(--mono); font-size: 0.82rem; }
+    .muted { color: var(--text-muted); }
+
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.45rem 0.75rem;
+      margin-bottom: 0.85rem;
+      overflow-x: auto;
+    }
+
+    .tool-filter-bar {
+      display: flex;
+      gap: 0.4rem;
+      margin-bottom: 0.75rem;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .tools-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 0.7rem;
+    }
+    .tool-card {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .tool-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .tool-name {
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 0.88rem;
+      color: #e2e8f0;
+      word-break: break-word;
+    }
+    .tool-desc {
+      font-size: 0.81rem;
+      color: var(--text-muted);
+      margin: 0;
+    }
+    .tool-params {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+    }
+    .param-chip {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      background: var(--surface-2);
+      color: #cbd5e1;
+      padding: 0.12rem 0.45rem;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+    .tool-policy-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+      margin-top: auto;
+      padding-top: 0.45rem;
+      border-top: 1px dashed var(--border);
+      font-size: 0.76rem;
+    }
+
+    /* Artifact chips */
+    .artifact-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-top: 0.5rem;
+    }
+    .artifact-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.3rem 0.62rem;
+      border-radius: 7px;
+      font-size: 0.8rem;
+      font-family: var(--mono);
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      text-decoration: none;
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .artifact-chip:hover { border-color: var(--accent); background: var(--accent-dim); }
+    .artifact-chip.missing {
+      color: var(--text-muted);
+      opacity: 0.55;
+      border-style: dashed;
+      cursor: default;
+    }
+    .artifact-chip.missing:hover { border-color: var(--border); background: var(--surface-3); }
+    .edit-tag {
+      font-family: var(--sans);
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--purple-dim);
+      color: var(--purple);
+    }
+
+    /* Onboarding Layout */
+    .studio-split {
+      display: grid;
+      grid-template-columns: 290px 1fr;
+      gap: 1.15rem;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .studio-split { grid-template-columns: 1fr; }
+    }
+    .app-sidebar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.85rem;
+    }
+    .app-item {
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+      padding: 0.62rem 0.72rem;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      margin-bottom: 0.35rem;
+      transition: all 0.14s;
+    }
+    .app-item:hover { background: var(--surface-2); }
+    .app-item.active {
+      background: var(--accent-dim);
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+    .phase-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.15rem;
+      margin-bottom: 0.8rem;
+      position: relative;
+    }
+    .phase-card.completed { border-left: 4px solid var(--green); }
+    .phase-card.ready { border-left: 4px solid var(--accent); }
+    .phase-card.pending { border-left: 4px solid var(--border); }
+    .phase-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+    .phase-actions {
+      display: flex;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .phase-opts {
+      display: flex;
+      gap: 0.65rem;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-top: 0.6rem;
+      padding-top: 0.55rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+    .phase-opts label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      cursor: pointer;
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(2, 6, 23, 0.76);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 1.25rem;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 620px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem 1.4rem;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      max-height: 90vh;
+      overflow-y: auto;
+    }
+    .modal.wide {
+      max-width: 1120px;
+      height: 86vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .form-field { margin-bottom: 0.85rem; }
+    .form-field label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 0.3rem;
+      color: #cbd5e1;
+    }
+    .form-field input, .form-field textarea, .form-field select { width: 100%; }
+
+    /* Markdown Editor */
+    .editor-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .editor-panes {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.85rem;
+      flex: 1;
+      min-height: 0;
+      margin-top: 0.75rem;
+    }
+    .editor-panes.single { grid-template-columns: 1fr; }
+    .editor-textarea {
+      width: 100%;
+      height: 100%;
+      resize: none;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      padding: 0.85rem;
+      background: var(--surface-3);
+    }
+    .md-preview {
+      height: 100%;
+      overflow-y: auto;
+      padding: 0.85rem 1.1rem;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-size: 0.88rem;
+    }
+    .md-preview h1, .md-preview h2, .md-preview h3 {
+      margin-top: 1rem;
+      margin-bottom: 0.4rem;
+      color: #f8fafc;
+    }
+    .md-preview code {
+      font-family: var(--mono);
+      background: var(--surface-2);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 0.82rem;
+    }
+    .md-preview pre {
+      background: #020617;
+      padding: 0.75rem;
+      border-radius: 7px;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+    }
+    .md-preview blockquote {
+      margin: 0.5rem 0;
+      padding: 0.4rem 0.85rem;
+      border-left: 3px solid var(--accent);
+      background: var(--accent-dim);
+      border-radius: 0 6px 6px 0;
+    }
+
+    /* Live Terminal Drawer */
+    .terminal-drawer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 45;
+      background: #050914;
+      border-top: 1px solid var(--border);
+      box-shadow: 0 -10px 35px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      height: 330px;
+      transition: transform 0.2s ease;
+    }
+    .terminal-drawer.collapsed {
+      transform: translateY(calc(100% - 40px));
+    }
+    .terminal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.45rem 1rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      height: 40px;
+      cursor: pointer;
+    }
+    .terminal-output {
+      flex: 1;
+      overflow-y: auto;
+      padding: 0.75rem 1rem;
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      line-height: 1.48;
+      color: #d1fae5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .terminal-input-row {
+      display: flex;
+      gap: 0.45rem;
+      padding: 0.5rem 1rem;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .terminal-input-row input { flex: 1; font-family: var(--mono); }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      top: 72px;
+      right: 20px;
+      z-index: 80;
+      background: var(--surface-2);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 0.65rem 1rem;
+      border-radius: 9px;
+      font-size: 0.84rem;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+      display: none;
+      max-width: 440px;
+    }
+    .toast.show { display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-badge">R</div>
+      <span>Rocky Studio</span>
+    </div>
+
+    <div class="nav-tabs" role="tablist">
+      <button class="nav-tab active" id="tab-bridges" onclick="switchTab('bridges')">MCP Servers</button>
+      <button class="nav-tab" id="tab-onboard" onclick="switchTab('onboard')">Onboard &amp; Phases</button>
+    </div>
+
+    <div class="device-bar">
+      <span id="device-pill" class="pill pill-muted"><span class="dot"></span> Checking B-Tab...</span>
+      <input id="target-serial" type="text" placeholder="192.168.1.251:5555" style="width: 165px;" title="ADB Target Serial" />
+      <button class="btn btn-sm" onclick="refreshAll()" title="Refresh Bridges, Apps &amp; Device">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- VIEW 1: MCP SERVERS -->
+    <section id="view-bridges">
+      <div class="section-header">
+        <div>
+          <h1>Registered Rocky MCP Servers</h1>
+          <p class="section-sub">Inspect every MCP server built in Rocky, explore all supported tools &amp; schemas, edit specs, and enforce Tier 2 policies.</p>
+        </div>
+        <div style="display:flex; gap:0.5rem;">
+          <button class="btn btn-primary" onclick="openOnboardModal()">+ Onboard New App</button>
+        </div>
+      </div>
+      <div id="bridges-container">
+        <div class="card muted">Loading Rocky MCP server library...</div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: ONBOARD & PHASES -->
+    <section id="view-onboard" style="display:none;">
+      <div class="section-header">
+        <div>
+          <h1>Application Onboarding &amp; Phase Runner</h1>
+          <p class="section-sub">Step through every Rocky phase, inspect or edit Markdown artifacts, and run or rerun any phase on demand.</p>
+        </div>
+        <div style="display:flex; gap:0.5rem;">
+          <button class="btn btn-primary" onclick="openOnboardModal()">+ Onboard New App</button>
+        </div>
+      </div>
+
+      <div class="studio-split">
+        <aside class="app-sidebar">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.6rem;">
+            <strong style="font-size:0.84rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.04em;">Applications</strong>
+            <span id="app-count" class="pill pill-muted">0</span>
+          </div>
+          <div id="apps-list"></div>
+        </aside>
+        <div id="phase-pipeline">
+          <div class="card muted">Select an application on the left or click <strong>+ Onboard New App</strong>.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: ONBOARD NEW APP -->
+  <div id="onboard-modal" class="modal-backdrop">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.9rem;">
+        <h2 style="margin:0; font-size:1.15rem;">Onboard New Android Application</h2>
+        <button class="btn btn-sm" onclick="closeOnboardModal()">Close</button>
+      </div>
+      <div class="form-field">
+        <label>Quick-Pick from Connected Tablet (optional)</label>
+        <div style="display:flex; gap:0.45rem;">
+          <select id="onboard-device-pkg" onchange="applyPickedPackage()">
+            <option value="">— Select an installed app on B-Tab —</option>
+          </select>
+          <button class="btn btn-sm" type="button" onclick="useForegroundApp()">Use Foreground</button>
+        </div>
+      </div>
+      <div class="form-field">
+        <label>Android APK Package Name *</label>
+        <input id="onboard-apk" type="text" placeholder="e.g. com.grandroundshealth.m" oninput="autoFillMcpName()" />
+      </div>
+      <div class="form-field">
+        <label>MCP Server Name *</label>
+        <input id="onboard-mcp" type="text" placeholder="e.g. included-health" />
+      </div>
+      <div class="form-field">
+        <label>What does this app do? (saved to discovery/guidance.md)</label>
+        <textarea id="onboard-desc" rows="2" placeholder="Describe the app so Rocky's crawler prioritizes relevant screens..."></textarea>
+      </div>
+      <div class="form-field">
+        <label>Desired Features (comma-separated)</label>
+        <textarea id="onboard-goals" rows="2" placeholder="e.g. View prescriptions, check lab results, read care messages, send message"></textarea>
+      </div>
+      <div class="form-field" style="display:flex; align-items:center; gap:0.45rem;">
+        <input id="onboard-starter-login" type="checkbox" style="width:auto;" />
+        <label for="onboard-starter-login" style="margin:0; font-weight:500;">Also create a starter editable <code>login.md</code> template</label>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
+        <button class="btn" onclick="closeOnboardModal()">Cancel</button>
+        <button class="btn btn-primary" onclick="submitOnboardApp()">Create &amp; Open Pipeline</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: MARKDOWN EDITOR / ARTIFACT VIEWER -->
+  <div id="editor-modal" class="modal-backdrop">
+    <div class="modal wide">
+      <div class="editor-toolbar">
+        <div>
+          <div style="display:flex; align-items:center; gap:0.5rem;">
+            <strong id="editor-title" class="mono" style="font-size:0.95rem;">artifact.md</strong>
+            <span id="editor-dirty" class="pill pill-amber" style="display:none;">Unsaved</span>
+            <span id="editor-readonly-badge" class="pill pill-muted" style="display:none;">Read-Only</span>
+          </div>
+          <div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">
+            <a id="editor-file-link" href="#" style="color:var(--accent); text-decoration:none;" class="mono"></a>
+          </div>
+        </div>
+        <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
+          <div id="editor-mode-group" style="display:flex; gap:0.25rem;">
+            <button class="btn btn-sm" onclick="setEditorMode('edit')">Edit</button>
+            <button class="btn btn-sm" onclick="setEditorMode('split')">Split</button>
+            <button class="btn btn-sm" onclick="setEditorMode('preview')">Preview</button>
+          </div>
+          <button id="editor-save-btn" class="btn btn-primary btn-sm" onclick="saveEditorArtifact()">Save (⌘S)</button>
+          <button id="editor-rebuild-btn" class="btn btn-success btn-sm" style="display:none;" onclick="rebuildFromEditor()">Save &amp; Rebuild MCP</button>
+          <button class="btn btn-sm" onclick="closeEditorModal()">Close</button>
+        </div>
+      </div>
+
+      <div id="editor-panes" class="editor-panes">
+        <textarea id="editor-textarea" class="editor-textarea" oninput="onEditorInput()"></textarea>
+        <div id="editor-preview" class="md-preview"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIVE TERMINAL DRAWER -->
+  <div id="terminal-drawer" class="terminal-drawer collapsed">
+    <div class="terminal-bar" onclick="toggleTerminal()">
+      <div style="display:flex; align-items:center; gap:0.6rem;">
+        <strong style="font-size:0.84rem;">Live Phase Runner</strong>
+        <span id="run-status-pill" class="pill pill-muted">Idle</span>
+        <span id="run-cmd-label" class="mono muted" style="font-size:0.76rem;"></span>
+      </div>
+      <div style="display:flex; gap:0.4rem; align-items:center;" onclick="event.stopPropagation()">
+        <select id="recent-runs-select" onchange="selectRecentRun()" style="padding:0.2rem 0.45rem; font-size:0.76rem; max-width:210px;">
+          <option value="">Recent runs...</option>
+        </select>
+        <button id="btn-cancel-run" class="btn btn-danger btn-sm" style="display:none;" onclick="cancelActiveRun()">Stop</button>
+        <button class="btn btn-sm" onclick="toggleTerminal()">Toggle</button>
+      </div>
+    </div>
+    <pre id="terminal-output" class="terminal-output">Click "Run" or "Rerun" on any phase to stream live output here...</pre>
+    <div class="terminal-input-row">
+      <input id="terminal-stdin" type="text" placeholder="Send interactive input to running phase (e.g. option number, y/n, or press Enter)..." onkeydown="if(event.key==='Enter') sendTerminalInput()" />
+      <button class="btn btn-sm" onclick="sendTerminalInput()">Send</button>
+      <button class="btn btn-sm" onclick="sendEnterKey()">Send Enter ↵</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      tab: 'bridges',
+      bridges: [],
+      apps: [],
+      selectedApk: null,
+      device: { ok: false, devices: [], foreground_package: null, installed_packages: [] },
+      editor: { path: '', original: '', content: '', editable: false, isMarkdown: false, mode: 'split' },
+      activeRunId: null,
+      activeEventSource: null,
+      recentRuns: [],
+      toolFilter: {},
+    };
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => el.classList.remove('show'), 4200);
+    }
+
+    function getTargetSerial() {
+      const val = document.getElementById('target-serial').value.trim();
+      if (val) localStorage.setItem('rocky_target_serial', val);
+      return val;
+    }
+
+    function switchTab(tab) {
+      state.tab = tab;
+      document.getElementById('view-bridges').style.display = tab === 'bridges' ? 'block' : 'none';
+      document.getElementById('view-onboard').style.display = tab === 'onboard' ? 'block' : 'none';
+      document.getElementById('tab-bridges').classList.toggle('active', tab === 'bridges');
+      document.getElementById('tab-onboard').classList.toggle('active', tab === 'onboard');
+    }
+
+    async function loadDeviceStatus() {
+      const target = document.getElementById('target-serial').value.trim();
+      const q = target ? `?target=${encodeURIComponent(target)}` : '';
+      try {
+        const res = await fetch(`/api/device/status${q}`);
+        const data = await res.json();
+        state.device = data;
+        const pill = document.getElementById('device-pill');
+        if (data.ok && data.selected_serial) {
+          pill.className = 'pill pill-green';
+          pill.innerHTML = `<span class="dot"></span> ${esc(data.selected_serial)}${data.foreground_package ? ' · ' + esc(data.foreground_package) : ''}`;
+          if (!document.getElementById('target-serial').value.trim()) {
+            document.getElementById('target-serial').value = data.selected_serial;
+          }
+        } else {
+          pill.className = 'pill pill-amber';
+          pill.innerHTML = `<span class="dot"></span> Tablet Offline`;
+        }
+        const sel = document.getElementById('onboard-device-pkg');
+        sel.innerHTML = '<option value="">— Select an installed app on B-Tab —</option>' +
+          (data.installed_packages || []).map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function loadBridges() {
+      const res = await fetch('/api/bridges');
+      const data = await res.json();
+      state.bridges = data.bridges || [];
+      renderBridges();
+    }
+
+    async function loadApps() {
+      const res = await fetch('/api/apps');
+      const data = await res.json();
+      state.apps = data.apps || [];
+      if (data.default_target && !document.getElementById('target-serial').value.trim()) {
+        document.getElementById('target-serial').value = data.default_target;
+      }
+      if (!state.selectedApk && state.apps.length > 0) {
+        state.selectedApk = state.apps[0].apk_package;
+      }
+      renderApps();
+    }
+
+    async function loadRuns() {
+      const res = await fetch('/api/runs');
+      const data = await res.json();
+      state.recentRuns = data.runs || [];
+      const sel = document.getElementById('recent-runs-select');
+      sel.innerHTML = '<option value="">Recent runs (' + state.recentRuns.length + ')</option>' +
+        state.recentRuns.map(r => `<option value="${esc(r.run_id)}" ${r.run_id === state.activeRunId ? 'selected' : ''}>[${esc(r.status)}] ${esc(r.phase)} · ${esc(r.apk_package)}</option>`).join('');
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadBridges(), loadApps(), loadDeviceStatus(), loadRuns()]);
+    }
+
+    function catBadge(cat) {
+      if (cat === 'core') return '<span class="pill pill-muted">Core</span>';
+      if (cat === 'tier1_safe') return '<span class="pill pill-green">Tier 1 Safe</span>';
+      if (cat === 'tier2_gated') return '<span class="pill pill-amber">Tier 2 Gated</span>';
+      if (cat === 'approval_gate') return '<span class="pill pill-purple">Approval Gate</span>';
+      return `<span class="pill pill-muted">${esc(cat)}</span>`;
+    }
+
+    function renderBridges() {
+      const container = document.getElementById('bridges-container');
+      if (!state.bridges.length) {
+        container.innerHTML = `<div class="card">No MCP servers built in Rocky yet. Click <strong>+ Onboard New App</strong> to build your first bridge.</div>`;
+        return;
+      }
+      container.innerHTML = state.bridges.map(b => {
+        const filter = state.toolFilter[b.mcp_name] || 'all';
+        const filteredTools = (b.tools || []).filter(t => filter === 'all' || t.category === filter);
+        return `
+          <div class="card">
+            <div class="bridge-header">
+              <div>
+                <div class="bridge-title">
+                  <h2>${esc(b.mcp_name)}</h2>
+                  <span class="pill pill-blue mono">${esc(b.apk_package)}</span>
+                  <span class="pill ${b.status === 'phase_b_ready' ? 'pill-purple' : 'pill-green'}">${esc(b.status)}</span>
+                  <span class="pill pill-muted">${b.tool_count} MCP Functions</span>
+                </div>
+                <div class="muted" style="font-size:0.82rem; margin-top:0.25rem;">
+                  Tier 1 Safe: <strong>${b.tier1_tool_count}</strong> · Tier 2 Server-Side Gated: <strong>${b.tier2_tool_count}</strong> · Forbidden: <strong>${b.forbidden_count}</strong>
+                </div>
+              </div>
+              <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+                <button class="btn btn-sm" onclick="openAppPipeline('${esc(b.apk_package)}')">Open Pipeline</button>
+                <button class="btn btn-sm btn-primary" onclick="syncToAgy('${esc(b.mcp_name)}')">Sync to Antigravity</button>
+                <button class="btn btn-sm" onclick="runPhase('${esc(b.apk_package)}', 'repair', { mcp_name: '${esc(b.mcp_name)}', no_agent: true })">Re-Validate</button>
+                <button class="btn btn-sm btn-danger" onclick="deleteBridge('${esc(b.mcp_name)}')">Remove</button>
+              </div>
+            </div>
+
+            <div class="cmd-box">
+              <code class="mono">${esc(b.serve_command)}${getTargetSerial() ? ' --target ' + esc(getTargetSerial()) : ''}</code>
+              <button class="btn btn-sm" onclick="copyText('${esc(b.serve_command)}')">Copy</button>
+            </div>
+
+            <div style="margin-bottom:0.85rem;">
+              <span class="muted" style="font-size:0.78rem; font-weight:600; text-transform:uppercase;">Generated Artifacts</span>
+              <div class="artifact-list">
+                ${(b.artifacts || []).map(a => `
+                  <button class="artifact-chip" onclick="openArtifact('${esc(a.rel_path)}')">
+                    <span>${esc(a.label)}</span>
+                    ${a.editable ? '<span class="edit-tag">EDIT MD</span>' : ''}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="tool-filter-bar">
+              <span class="muted" style="font-size:0.78rem; font-weight:600; text-transform:uppercase; margin-right:0.25rem;">Supported Functions</span>
+              ${['all', 'tier1_safe', 'tier2_gated', 'approval_gate', 'core'].map(cat => `
+                <button class="btn btn-sm ${filter === cat ? 'btn-primary' : ''}" onclick="setToolFilter('${esc(b.mcp_name)}', '${cat}')">
+                  ${cat === 'all' ? 'All (' + b.tools.length + ')' : cat.replace('_', ' ')}
+                </button>
+              `).join('')}
+            </div>
+
+            <div class="tools-grid">
+              ${filteredTools.map(t => `
+                <div class="tool-card">
+                  <div class="tool-head">
+                    <span class="tool-name">${esc(t.name)}()</span>
+                    ${catBadge(t.category)}
+                  </div>
+                  <p class="tool-desc">${esc(t.description || 'No description.')}</p>
+                  <div class="tool-params">
+                    ${(t.parameters || []).length
+                      ? t.parameters.map(p => `<span class="param-chip">${esc(p.name)}: ${esc(p.type)}${p.default !== undefined && p.default !== null ? ' = ' + esc(JSON.stringify(p.default)) : ''}</span>`).join('')
+                      : '<span class="param-chip muted">no parameters</span>'}
+                  </div>
+                  ${t.category === 'tier1_safe' || t.category === 'tier2_gated' ? `
+                    <div class="tool-policy-row">
+                      <span class="muted">Server Policy:</span>
+                      <select style="padding:0.2rem 0.45rem; font-size:0.76rem;" onchange="updateToolPolicy('${esc(b.apk_package)}', '${esc(t.name)}', this.value)">
+                        <option value="auto_approved" ${t.policy.mode === 'auto_approved' ? 'selected' : ''}>Auto-Approved</option>
+                        <option value="require_approval_during" ${['require_approval_during','require_intervention'].includes(t.policy.mode) ? 'selected' : ''}>Require Approval (During)</option>
+                        <option value="require_approval_prior" ${['require_approval_prior','pre_approved_with_limits'].includes(t.policy.mode) ? 'selected' : ''}>Pre-Approved w/ Limits</option>
+                        <option value="forbidden" ${t.policy.mode === 'forbidden' ? 'selected' : ''}>Forbidden</option>
+                      </select>
+                    </div>
+                  ` : ''}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function setToolFilter(mcpName, cat) {
+      state.toolFilter[mcpName] = cat;
+      renderBridges();
+    }
+
+    function openAppPipeline(apk) {
+      state.selectedApk = apk;
+      switchTab('onboard');
+      renderApps();
+    }
+
+    function renderApps() {
+      document.getElementById('app-count').textContent = String(state.apps.length);
+      const list = document.getElementById('apps-list');
+      if (!state.apps.length) {
+        list.innerHTML = '<div class="muted" style="font-size:0.84rem; padding:0.5rem;">No onboarded apps yet.</div>';
+        document.getElementById('phase-pipeline').innerHTML = '<div class="card muted">Click <strong>+ Onboard New App</strong> to begin.</div>';
+        return;
+      }
+      list.innerHTML = state.apps.map(a => `
+        <div class="app-item ${a.apk_package === state.selectedApk ? 'active' : ''}" onclick="selectApp('${esc(a.apk_package)}')">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem;">
+            <strong style="font-size:0.9rem;">${esc(a.mcp_name)}</strong>
+            ${a.has_library_bridge
+              ? `<span class="pill pill-green" style="font-size:0.68rem;">${esc(a.library_status || 'built')}</span>`
+              : '<span class="pill pill-amber" style="font-size:0.68rem;">onboarding</span>'}
+          </div>
+          <span class="mono muted" style="font-size:0.74rem; word-break:break-all;">${esc(a.apk_package)}</span>
+        </div>
+      `).join('');
+
+      const app = state.apps.find(a => a.apk_package === state.selectedApk) || state.apps[0];
+      if (!app) return;
+      renderPipeline(app);
+    }
+
+    function selectApp(apk) {
+      state.selectedApk = apk;
+      renderApps();
+    }
+
+    function phaseStatusPill(st) {
+      if (st === 'completed') return '<span class="pill pill-green">Completed</span>';
+      if (st === 'ready') return '<span class="pill pill-blue">Ready</span>';
+      return '<span class="pill pill-muted">Pending</span>';
+    }
+
+    function renderPipeline(app) {
+      const container = document.getElementById('phase-pipeline');
+      container.innerHTML = `
+        <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+          <div>
+            <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+              <h2 style="margin:0; font-size:1.2rem;">${esc(app.app_label)}</h2>
+              <span class="pill pill-blue mono">${esc(app.apk_package)}</span>
+              <span class="pill pill-muted">MCP: ${esc(app.mcp_name)}</span>
+            </div>
+            <div class="mono muted" style="font-size:0.76rem; margin-top:0.25rem;">Work Dir: ${esc(app.work_dir)}</div>
+          </div>
+          ${app.has_library_bridge
+            ? `<button class="btn btn-sm btn-primary" onclick="switchTab('bridges')">View ${app.tier1_tool_count + app.tier2_tool_count} Built Tools →</button>`
+            : ''}
+        </div>
+
+        ${app.phases.map(ph => `
+          <div class="phase-card ${esc(ph.status)}">
+            <div class="phase-top">
+              <div>
+                <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                  <strong style="font-size:0.98rem;">${esc(ph.title)}</strong>
+                  ${phaseStatusPill(ph.status)}
+                </div>
+                <p class="muted" style="margin:0.25rem 0 0; font-size:0.83rem;">${esc(ph.description)}</p>
+              </div>
+              <div class="phase-actions">
+                ${ph.actions.map(act => {
+                  const isPrimary = ['watch-login', 'explore', 'generate-spec', 'build', 'doctor'].includes(act.id);
+                  if (act.id === 'generate-spec') {
+                    return `<button class="btn btn-sm ${isPrimary ? 'btn-primary' : ''}" ${act.disabled ? 'disabled' : ''} onclick="generateSpec('${esc(app.apk_package)}')">${esc(act.label)}</button>`;
+                  }
+                  return `<button class="btn btn-sm ${isPrimary ? 'btn-primary' : ''}" ${act.disabled ? 'disabled' : ''} onclick="triggerPhaseAction('${esc(app.apk_package)}', '${esc(app.mcp_name)}', '${esc(act.id)}')">${esc(act.label)}</button>`;
+                }).join('')}
+              </div>
+            </div>
+
+            ${ph.artifacts.length ? `
+              <div class="artifact-list">
+                ${ph.artifacts.map(a => a.exists
+                  ? `<button class="artifact-chip" onclick="openArtifact('${esc(a.rel_path)}')" title="${esc(a.abs_path)}">
+                       <span>${esc(a.label)}</span>
+                       ${a.editable ? '<span class="edit-tag">EDIT MD</span>' : '<span class="muted" style="font-size:0.7rem;">VIEW</span>'}
+                     </button>`
+                  : `<span class="artifact-chip missing" title="Not generated yet">${esc(a.label)} (not yet generated)</span>`
+                ).join('')}
+              </div>
+            ` : ''}
+
+            ${ph.id === 'explore' ? `
+              <div class="phase-opts">
+                <label><input type="checkbox" id="opt-explore-login" /> Ensure login first</label>
+                <label><input type="checkbox" id="opt-explore-no-agent" /> Offline catalog (--no-agent)</label>
+                <input type="text" id="opt-explore-rescan" placeholder="Optional rescan hints (comma-separated)..." style="width:280px; padding:0.28rem 0.5rem; font-size:0.78rem;" />
+              </div>
+            ` : ''}
+
+            ${ph.id === 'build' ? `
+              <div class="phase-opts">
+                <label><input type="checkbox" id="opt-build-refine" /> Antigravity parser refine (--refine)</label>
+                <label><input type="checkbox" id="opt-build-tier1" /> Tier 1 only (--tier1-only)</label>
+                <label><input type="checkbox" id="opt-build-no-agent" checked /> Deterministic fast build (--no-agent)</label>
+              </div>
+            ` : ''}
+          </div>
+        `).join('')}
+      `;
+    }
+
+    function triggerPhaseAction(apk, mcpName, actionId) {
+      const options = { mcp_name: mcpName };
+      if (actionId === 'explore') {
+        options.ensure_login = !!document.getElementById('opt-explore-login')?.checked;
+        options.no_agent = !!document.getElementById('opt-explore-no-agent')?.checked;
+        const rescan = document.getElementById('opt-explore-rescan')?.value.trim();
+        if (rescan) options.rescan = rescan;
+      } else if (actionId === 'build' || actionId === 'build-smoke') {
+        options.refine = !!document.getElementById('opt-build-refine')?.checked;
+        options.tier1_only = !!document.getElementById('opt-build-tier1')?.checked;
+        options.no_agent = !!document.getElementById('opt-build-no-agent')?.checked;
+      }
+      runPhase(apk, actionId, options);
+    }
+
+    async function runPhase(apk, phase, options = {}) {
+      const target = getTargetSerial();
+      const res = await fetch('/api/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apk_package: apk,
+          mcp_name: options.mcp_name || '',
+          phase,
+          target,
+          options,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Failed to start phase');
+        return;
+      }
+      attachRunStream(data);
+      loadRuns();
+    }
+
+    function attachRunStream(runSummary) {
+      if (state.activeEventSource) {
+        state.activeEventSource.close();
+        state.activeEventSource = null;
+      }
+      state.activeRunId = runSummary.run_id;
+      const drawer = document.getElementById('terminal-drawer');
+      drawer.classList.remove('collapsed');
+
+      const out = document.getElementById('terminal-output');
+      out.textContent = `$ ${runSummary.command}\n\n`;
+      setRunBadge('running', runSummary.command);
+
+      const es = new EventSource(`/api/runs/${encodeURIComponent(runSummary.run_id)}/stream`);
+      state.activeEventSource = es;
+      es.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'chunk') {
+          out.textContent += msg.text;
+          out.scrollTop = out.scrollHeight;
+        } else if (msg.type === 'done') {
+          setRunBadge(msg.status, runSummary.command);
+          es.close();
+          state.activeEventSource = null;
+          refreshAll();
+          showToast(`Phase "${runSummary.phase}" finished (${msg.status}, exit ${msg.exit_code}).`);
+        }
+      };
+      es.onerror = () => {
+        es.close();
+        state.activeEventSource = null;
+      };
+    }
+
+    function setRunBadge(status, cmd) {
+      const pill = document.getElementById('run-status-pill');
+      const stopBtn = document.getElementById('btn-cancel-run');
+      document.getElementById('run-cmd-label').textContent = cmd || '';
+      stopBtn.style.display = status === 'running' ? 'inline-flex' : 'none';
+      if (status === 'running') { pill.className = 'pill pill-blue'; pill.textContent = 'Running...'; }
+      else if (status === 'succeeded') { pill.className = 'pill pill-green'; pill.textContent = 'Passed'; }
+      else if (status === 'failed') { pill.className = 'pill pill-red'; pill.textContent = 'Failed'; }
+      else if (status === 'cancelled') { pill.className = 'pill pill-amber'; pill.textContent = 'Cancelled'; }
+      else { pill.className = 'pill pill-muted'; pill.textContent = 'Idle'; }
+    }
+
+    async function selectRecentRun() {
+      const rid = document.getElementById('recent-runs-select').value;
+      if (!rid) return;
+      const res = await fetch(`/api/runs/${encodeURIComponent(rid)}`);
+      const data = await res.json();
+      if (!res.ok) return;
+      state.activeRunId = rid;
+      document.getElementById('terminal-drawer').classList.remove('collapsed');
+      const out = document.getElementById('terminal-output');
+      out.textContent = `$ ${data.command}\n\n${data.output || ''}`;
+      out.scrollTop = out.scrollHeight;
+      setRunBadge(data.status, data.command);
+      if (data.status === 'running') attachRunStream(data);
+    }
+
+    async function sendTerminalInput() {
+      if (!state.activeRunId) return;
+      const inp = document.getElementById('terminal-stdin');
+      const text = inp.value + '\n';
+      inp.value = '';
+      await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/input`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+    }
+
+    async function sendEnterKey() {
+      if (!state.activeRunId) return;
+      await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/input`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '\n' }),
+      });
+    }
+
+    async function cancelActiveRun() {
+      if (!state.activeRunId) return;
+      await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/cancel`, { method: 'POST' });
+    }
+
+    function toggleTerminal() {
+      document.getElementById('terminal-drawer').classList.toggle('collapsed');
+    }
+
+    /* Onboarding Modal */
+    function openOnboardModal() {
+      document.getElementById('onboard-modal').classList.add('open');
+      loadDeviceStatus();
+    }
+    function closeOnboardModal() {
+      document.getElementById('onboard-modal').classList.remove('open');
+    }
+    function applyPickedPackage() {
+      const pkg = document.getElementById('onboard-device-pkg').value;
+      if (pkg) {
+        document.getElementById('onboard-apk').value = pkg;
+        autoFillMcpName();
+      }
+    }
+    function useForegroundApp() {
+      if (state.device.foreground_package) {
+        document.getElementById('onboard-apk').value = state.device.foreground_package;
+        autoFillMcpName();
+      } else {
+        showToast('No foreground app detected on B-Tab.');
+      }
+    }
+    function autoFillMcpName() {
+      const apk = document.getElementById('onboard-apk').value.trim();
+      const mcpEl = document.getElementById('onboard-mcp');
+      if (!apk) return;
+      const parts = apk.split('.').filter(Boolean);
+      const guess = parts[parts.length - 1] === 'm' && parts.length >= 2 ? parts[parts.length - 2] : parts[parts.length - 1];
+      mcpEl.value = (guess || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    }
+
+    async function submitOnboardApp() {
+      const apk = document.getElementById('onboard-apk').value.trim();
+      const mcp = document.getElementById('onboard-mcp').value.trim();
+      const desc = document.getElementById('onboard-desc').value.trim();
+      const goals = document.getElementById('onboard-goals').value.trim();
+      const createStarterLogin = document.getElementById('onboard-starter-login').checked;
+
+      const res = await fetch('/api/apps/onboard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apk_package: apk,
+          mcp_name: mcp,
+          app_description: desc,
+          desired_features: goals,
+          target: getTargetSerial(),
+          create_starter_login: createStarterLogin,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Failed to onboard app');
+        return;
+      }
+      closeOnboardModal();
+      state.selectedApk = data.apk_package;
+      switchTab('onboard');
+      await loadApps();
+      showToast(`Onboarded ${data.mcp_name} (${data.apk_package}) — guidance.md created.`);
+    }
+
+    async function generateSpec(apk) {
+      const res = await fetch(`/api/apps/${encodeURIComponent(apk)}/generate-spec`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Failed to generate mcp_spec.md');
+        return;
+      }
+      await loadApps();
+      showToast(`Generated mcp_spec.md (${data.tier1_count} Tier 1, ${data.tier2_count} Tier 2). Opening editor...`);
+      openArtifact(data.rel_path);
+    }
+
+    /* Policy & Antigravity Sync */
+    async function updateToolPolicy(apk, featureId, mode) {
+      const res = await fetch('/api/policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apk_package: apk, feature_id: featureId, mode }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast(`Policy updated: ${featureId} -> ${mode}`);
+        loadBridges();
+      } else {
+        showToast(data.error || 'Policy update failed');
+      }
+    }
+
+    async function syncToAgy(mcpName) {
+      const res = await fetch(`/api/bridges/${encodeURIComponent(mcpName)}/sync-agy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: getTargetSerial() }),
+      });
+      const data = await res.json();
+      showToast(data.ok ? (data.message || `Synced ${mcpName} to Antigravity`) : (data.error || 'Sync failed'));
+    }
+
+    async function deleteBridge(mcpName) {
+      if (!confirm(`Remove MCP server "${mcpName}" from Rocky library? (Your .rocky-work artifacts are preserved.)`)) return;
+      const res = await fetch(`/api/bridges/${encodeURIComponent(mcpName)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (res.ok) {
+        showToast(`Removed ${mcpName} from Rocky library.`);
+        refreshAll();
+      } else {
+        showToast(data.error || 'Delete failed');
+      }
+    }
+
+    /* Artifact Viewer & Markdown Editor */
+    async function openArtifact(relPath) {
+      const res = await fetch(`/api/artifacts?path=${encodeURIComponent(relPath)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Could not open artifact');
+        return;
+      }
+      state.editor = {
+        path: data.rel_path,
+        original: data.content,
+        content: data.content,
+        editable: !!data.editable,
+        isMarkdown: !!data.is_markdown,
+        mode: data.is_markdown ? 'split' : 'edit',
+      };
+      document.getElementById('editor-title').textContent = data.rel_path;
+      const link = document.getElementById('editor-file-link');
+      link.textContent = data.file_url;
+      link.href = data.file_url;
+
+      const ta = document.getElementById('editor-textarea');
+      ta.value = data.content;
+      ta.readOnly = !data.editable;
+
+      document.getElementById('editor-save-btn').style.display = data.editable ? 'inline-flex' : 'none';
+      document.getElementById('editor-readonly-badge').style.display = data.editable ? 'none' : 'inline-flex';
+      document.getElementById('editor-mode-group').style.display = data.is_markdown ? 'flex' : 'none';
+      const isSpec = data.rel_path.endsWith('mcp_spec.md') || data.rel_path.endsWith('/spec.md');
+      document.getElementById('editor-rebuild-btn').style.display = (data.editable && isSpec) ? 'inline-flex' : 'none';
+      document.getElementById('editor-dirty').style.display = 'none';
+
+      setEditorMode(state.editor.mode);
+      renderMarkdownPreview();
+      document.getElementById('editor-modal').classList.add('open');
+    }
+
+    function closeEditorModal() {
+      document.getElementById('editor-modal').classList.remove('open');
+    }
+
+    function setEditorMode(mode) {
+      state.editor.mode = mode;
+      const panes = document.getElementById('editor-panes');
+      const ta = document.getElementById('editor-textarea');
+      const prev = document.getElementById('editor-preview');
+      if (mode === 'edit') {
+        panes.classList.add('single');
+        ta.style.display = 'block';
+        prev.style.display = 'none';
+      } else if (mode === 'preview') {
+        panes.classList.add('single');
+        ta.style.display = 'none';
+        prev.style.display = 'block';
+      } else {
+        panes.classList.remove('single');
+        ta.style.display = 'block';
+        prev.style.display = 'block';
+      }
+    }
+
+    function onEditorInput() {
+      const val = document.getElementById('editor-textarea').value;
+      state.editor.content = val;
+      document.getElementById('editor-dirty').style.display = val !== state.editor.original ? 'inline-flex' : 'none';
+      if (state.editor.isMarkdown) renderMarkdownPreview();
+    }
+
+    function renderMarkdownPreview() {
+      const raw = state.editor.content || '';
+      const lines = raw.split('\n');
+      let html = '';
+      let inCode = false;
+      let inList = false;
+      for (const line of lines) {
+        if (line.trim().startsWith('```')) {
+          if (inList) { html += '</ul>'; inList = false; }
+          html += inCode ? '</code></pre>' : '<pre><code>';
+          inCode = !inCode;
+          continue;
+        }
+        if (inCode) { html += esc(line) + '\n'; continue; }
+        let t = esc(line)
+          .replace(/`([^`]+)`/g, '<code>$1</code>')
+          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+        if (/^###\s+/.test(line)) { if (inList) { html += '</ul>'; inList = false; } html += `<h3>${t.replace(/^###\s+/, '')}</h3>`; }
+        else if (/^##\s+/.test(line)) { if (inList) { html += '</ul>'; inList = false; } html += `<h2>${t.replace(/^##\s+/, '')}</h2>`; }
+        else if (/^#\s+/.test(line)) { if (inList) { html += '</ul>'; inList = false; } html += `<h1>${t.replace(/^#\s+/, '')}</h1>`; }
+        else if (/^>\s?/.test(line)) { if (inList) { html += '</ul>'; inList = false; } html += `<blockquote>${t.replace(/^&gt;\s?/, '')}</blockquote>`; }
+        else if (/^[-*]\s+/.test(line)) {
+          if (!inList) { html += '<ul>'; inList = true; }
+          html += `<li>${t.replace(/^[-*]\s+/, '')}</li>`;
+        } else if (line.trim() === '---') {
+          if (inList) { html += '</ul>'; inList = false; }
+          html += '<hr style="border:none; border-top:1px solid var(--border); margin:0.85rem 0;" />';
+        } else if (line.trim() === '') {
+          if (inList) { html += '</ul>'; inList = false; }
+        } else {
+          if (inList) { html += '</ul>'; inList = false; }
+          html += `<p style="margin:0.35rem 0;">${t}</p>`;
+        }
+      }
+      if (inList) html += '</ul>';
+      if (inCode) html += '</code></pre>';
+      document.getElementById('editor-preview').innerHTML = html;
+    }
+
+    async function saveEditorArtifact() {
+      if (!state.editor.editable) return false;
+      const res = await fetch('/api/artifacts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: state.editor.path, content: state.editor.content }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Failed to save Markdown');
+        return false;
+      }
+      state.editor.original = state.editor.content;
+      document.getElementById('editor-dirty').style.display = 'none';
+      showToast(data.hint || 'Saved Markdown artifact.');
+      refreshAll();
+      return true;
+    }
+
+    async function rebuildFromEditor() {
+      const ok = await saveEditorArtifact();
+      if (!ok) return;
+      const path = state.editor.path;
+      closeEditorModal();
+      await runPhase(state.selectedApk || 'spec', 'build', { spec_path: path, no_agent: true });
+    }
+
+    function copyText(txt) {
+      navigator.clipboard?.writeText(txt).then(() => showToast('Copied to clipboard.'));
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && document.getElementById('editor-modal').classList.contains('open')) {
+        e.preventDefault();
+        saveEditorArtifact();
+      }
+    });
+
+    /* Init */
+    const savedTarget = localStorage.getItem('rocky_target_serial');
+    if (savedTarget) document.getElementById('target-serial').value = savedTarget;
+    refreshAll();
+  </script>
+</body>
+</html>
