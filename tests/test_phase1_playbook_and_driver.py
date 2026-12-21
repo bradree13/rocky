@@ -519,3 +519,19 @@ def test_driver_fill_form_completes_username_password_submit_in_one_call(tmp_pat
     assert lock.recipe.steps[0].action == "fill_and_submit"
     assert [f.slot for f in lock.recipe.steps[0].fields] == ["identity.email", "secret.password"]
     assert lock.recipe.steps[0].submit_selector_chain[0].resource_id == "btn_login"
+
+
+def test_capture_authenticated_shell_pre_authenticated_no_crash() -> None:
+    from rocky_builder.recorder import PassiveWalkthroughRecorder
+
+    fake_dev = MagicMock()
+    fake_dev.package_name = "com.example.alreadysignedin"
+    fake_dev.current_app.return_value = ("com.example.alreadysignedin", ".Main")
+    fake_dev.dump_xml.return_value = FORM_HOME_XML.replace("co.formhealth", "com.example.alreadysignedin")
+
+    rec = PassiveWalkthroughRecorder(fake_dev, app_label="Already Signed In", enable_touch_stream=False)
+    session = rec.capture_authenticated_shell(login_pattern="pre_authenticated")
+    assert session.package_name == "com.example.alreadysignedin"
+    assert session.login_pattern == "pre_authenticated"
+    assert len(session.frames) == 1
+    assert session.actions == []

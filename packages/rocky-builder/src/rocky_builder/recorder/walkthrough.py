@@ -498,7 +498,7 @@ class PassiveWalkthroughRecorder:
         """Capture a single authenticated screen snapshot when no automated login is needed."""
         frame, _ = self._snapshot(0)
         return WalkthroughSession(
-            package_name=self.package_name,
+            package_name=self.device.package_name or frame.package_name,
             app_label=self.app_label,
             frames=[frame],
             actions=[],

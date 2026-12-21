@@ -258,17 +258,8 @@ def cmd_watch_login(
 
     if not chosen_pattern.requires_login_steps:
         console.print(
-            Panel.fit(
-                f"[bold cyan]{app_label}[/bold cyan] ([dim]{pkg}[/dim]) — [bold]No automated login needed[/bold]\n\n"
-                "Make sure the app is already signed in and showing its main screen on your tablet.\n"
-                "[bold green]Press ENTER here to capture the logged-in screen.[/bold green]",
-                title="Rocky Bridge — Pre-Authenticated Capture",
-            )
+            f"[cyan]Capturing currently open authenticated screen for [bold]{app_label}[/bold] ([dim]{pkg}[/dim]) — no login steps needed...[/cyan]"
         )
-        try:
-            input()
-        except EOFError:
-            pass
         session = recorder.capture_authenticated_shell(login_pattern=chosen_pattern.pattern_id)
         console.print(
             "[bold green]Captured authenticated shell (no login steps required).[/bold green]"
