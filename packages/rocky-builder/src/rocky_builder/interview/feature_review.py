@@ -25,7 +25,7 @@ from rocky_core.policies import (
     Tier2FeaturePolicy,
 )
 
-from ..discovery.models import ApprovedFeature, FeatureCandidate, FeatureCatalog, FeaturePlan
+from ..discovery.models import AppGraph, ApprovedFeature, FeatureCandidate, FeatureCatalog, FeaturePlan
 from ..recorder.walkthrough import PassiveWalkthroughRecorder
 from ..redactor import LocalPhiRedactor
 
@@ -50,7 +50,11 @@ def _render_catalog_table(catalog: FeatureCatalog, con: Console) -> None:
 
 
 def render_feature_plan_markdown(plan: FeaturePlan) -> str:
-    """Render human-readable `features.md` grouped by agent permission control mode."""
+    """Render the human-editable `mcp_spec.md` blueprint for human review & agent codegen."""
+    return plan.to_markdown()
+
+
+def _legacy_render_feature_plan_markdown(plan: FeaturePlan) -> str:
     all_enabled = [*plan.tier1_features, *plan.tier2_features]
     auto_ok = [f for f in all_enabled if f.permission_mode == "auto_approved"]
     approval_req = [
@@ -278,6 +282,7 @@ def run_feature_review(
     catalog: FeatureCatalog,
     *,
     out_dir: Path,
+    graph: AppGraph | None = None,
     policies_path: Path = DEFAULT_POLICIES_PATH,
     device: AndroidDevice | None = None,
     redactor: LocalPhiRedactor | None = None,
@@ -287,7 +292,7 @@ def run_feature_review(
     auto_approve_tier1: bool = True,
     auto_approve_tier2: bool = False,
     console: Console | None = None,
-) -> tuple[FeaturePlan, Path, Path]:
+) -> tuple[FeaturePlan, Path]:
     """Run Stage 3: Missing-feature rescan loop -> per-feature 3-state permission review -> persist plan & policies."""
     con = console or Console(stderr=False)
     policies_cfg = RockyPoliciesConfig.load(policies_path)
@@ -470,6 +475,12 @@ def run_feature_review(
     if policies_dirty:
         policies_cfg.save(policies_path)
 
+    screens_summary: list[str] = []
+    if graph is not None:
+        for s in graph.screens:
+            path_txt = " -> ".join(s.nav_path) if s.nav_path else "Home"
+            screens_summary.append(f"`{s.screen_id}` **{s.title}** (Path: {path_txt}; Fixture: `discovery/{s.fixture_file}`)")
+
     plan = FeaturePlan(
         package_name=active_catalog.package_name,
         mcp_name=active_catalog.mcp_name,
@@ -478,8 +489,8 @@ def run_feature_review(
         tier2_features=approved_t2,
         forbidden_features=forbidden,
         skipped_feature_ids=skipped,
+        user_guidance=active_catalog.user_guidance or (graph.user_guidance if graph else None),
+        discovered_screens_summary=screens_summary,
     )
-    yaml_path = plan.save(out_dir / "feature_plan.yaml")
-    md_path = out_dir / "features.md"
-    md_path.write_text(render_feature_plan_markdown(plan), encoding="utf-8")
-    return plan, yaml_path, md_path
+    spec_md_path = plan.save_markdown(out_dir / "mcp_spec.md")
+    return plan, spec_md_path

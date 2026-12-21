@@ -432,7 +432,7 @@ class SafeAppExplorer:
         _explore_from(root_screen, root_targets, depth=0)
 
         if self.guidance is not None:
-            self.guidance.save(self.out_dir / "guidance.yaml")
+            self.guidance.save(self.out_dir / "guidance.md")
 
         graph = AppGraph(
             package_name=self.package_name,

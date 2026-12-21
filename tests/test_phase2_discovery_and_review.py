@@ -493,14 +493,15 @@ def test_feature_review_two_tier_approval_and_policy_persistence(tmp_path: Path)
         patch("rocky_builder.interview.feature_review.questionary.select", side_effect=lambda *a, **kw: _mk_q(select_answers)),
         patch("rocky_builder.interview.feature_review.questionary.text", side_effect=lambda *a, **kw: _mk_q(text_answers)),
     ):
-        plan, yaml_path, md_path = run_feature_review(
+        plan, spec_md_path = run_feature_review(
             catalog,
             out_dir=work_dir,
             policies_path=policies_path,
             non_interactive=False,
         )
 
-    assert yaml_path.exists() and md_path.exists() and policies_path.exists()
+    assert spec_md_path.name == 'mcp_spec.md' and spec_md_path.exists() and policies_path.exists()
+    assert not (work_dir / 'feature_plan.yaml').exists()
     assert [f.feature_id for f in plan.tier1_features] == ["list_medications", "add_to_cart"]
     assert plan.tier1_features[0].permission_mode == "auto_approved"
     assert plan.tier1_features[1].permission_mode == "require_approval_during"
@@ -521,12 +522,23 @@ def test_feature_review_two_tier_approval_and_policy_persistence(tmp_path: Path)
     assert msg_pol.approval_timing == "during"
     assert loaded_pols.is_forbidden(package_name=PKG, feature_id="request_refill") is True
     assert loaded_pols.is_forbidden(package_name=PKG, feature_id="list_medications") is False
-    # Readable features.md contains all 3 permission sections
-    md_body = md_path.read_text(encoding="utf-8")
+    # Editable mcp_spec.md contains all 3 permission sections & round-trips cleanly via FeaturePlan.load_markdown!
+    md_body = spec_md_path.read_text(encoding="utf-8")
     assert "Auto-Approved for Agent Control" in md_body
     assert "Requires Human Approval" in md_body
     assert "Forbidden for Any Agent to Use" in md_body
     assert "request_refill" in md_body
+
+    from rocky_builder.discovery import FeaturePlan
+    reloaded_plan = FeaturePlan.load_markdown(spec_md_path)
+    assert reloaded_plan.package_name == PKG
+    assert reloaded_plan.mcp_name == "shop-health"
+    assert [f.feature_id for f in reloaded_plan.tier1_features] == ["list_medications", "add_to_cart"]
+    assert reloaded_plan.tier1_features[1].permission_mode == "require_approval_during"
+    assert [f.feature_id for f in reloaded_plan.tier2_features] == ["complete_order", "send_message"]
+    assert reloaded_plan.tier2_features[0].tier2_policy is not None
+    assert reloaded_plan.tier2_features[0].tier2_policy.max_order_total_usd == 35.0
+    assert [f.feature_id for f in reloaded_plan.forbidden_features] == ["request_refill"]
 
 
 def test_missing_feature_rescan_discovers_hidden_menu_feature_and_merges_catalog(tmp_path: Path) -> None:
@@ -637,7 +649,7 @@ def test_missing_feature_rescan_discovers_hidden_menu_feature_and_merges_catalog
         patch("rocky_builder.interview.feature_review.questionary.text", side_effect=_mk_text),
         patch("rocky_builder.interview.feature_review.questionary.select", side_effect=_mk_sel),
     ):
-        plan, _, _ = run_feature_review(
+        plan, _ = run_feature_review(
             initial_cat,
             out_dir=tmp_path / "work",
             policies_path=tmp_path / "policies.yaml",
@@ -726,7 +738,7 @@ def test_initial_user_guidance_prioritizes_desired_features_during_scan(tmp_path
     graph = explorer.explore()
     assert dev.tapped_order[0] == "Lab Results"
     assert "Pay Bill" not in dev.tapped_order  # Firewall still hard-blocks commitment!
-    assert (disc_dir / "guidance.yaml").is_file()
+    assert (disc_dir / "guidance.md").is_file()
     assert graph.user_guidance is not None
     assert graph.user_guidance.desired_features == ["lab results", "billing"]
 

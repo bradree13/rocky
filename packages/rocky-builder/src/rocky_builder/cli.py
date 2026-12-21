@@ -642,7 +642,7 @@ def _collect_discovery_guidance(
     interactive: bool = True,
 ) -> DiscoveryGuidance:
     """Initial Step: ask the user what the app is and what features they want supported."""
-    existing_path = disc_dir / "guidance.yaml"
+    existing_path = (disc_dir / "guidance.md") if (disc_dir / "guidance.md").is_file() else (disc_dir / "guidance.yaml")
     existing = DiscoveryGuidance.load(existing_path) if existing_path.is_file() else DiscoveryGuidance()
 
     if about is not None or goals is not None or not interactive:
@@ -860,9 +860,12 @@ def cmd_review(
         )
         return new_cat
 
-    plan, yaml_path, md_path = run_feature_review(
+    graph_file = disc_dir / "app_graph.json"
+    loaded_graph = AppGraph.load(graph_file) if graph_file.is_file() else None
+    plan, spec_md_path = run_feature_review(
         catalog,
         out_dir=work_dir,
+        graph=loaded_graph,
         policies_path=policies_path,
         device=dev,
         redactor=redactor,
@@ -872,13 +875,15 @@ def cmd_review(
         console=console,
     )
     console.print(
-        f"\n[bold green]Saved Approved Feature & Permission Plan![/bold green] "
+        f"\n[bold green]Saved Editable MCP Server Spec (`mcp_spec.md`)![/bold green] "
         f"Tier 1={len(plan.tier1_features)}, Tier 2={len(plan.tier2_features)}, "
         f"Forbidden={len(plan.forbidden_features)}, Skipped={len(plan.skipped_feature_ids)}"
     )
-    console.print(f"[dim]Plan YAML: {yaml_path}[/dim]")
-    console.print(f"[dim]Readable Summary: {md_path}[/dim]")
-    console.print(f"[dim]Local Agent Policies saved at: {policies_path}[/dim]")
+    console.print(
+        f"[cyan]Review or edit:[/cyan] {spec_md_path}\n"
+        f"[dim]The builder agent reads `mcp_spec.md` directly to implement your MCP server. "
+        f"Local agent policies saved at: {policies_path}[/dim]"
+    )
 
 
 @app.command("discover")
