@@ -28,6 +28,7 @@ class LoginPlaybookMeta(BaseModel):
     slug: str
     app_label: str
     package_name: str
+    login_pattern: str | None = None
     identity_name: str | None = None
     otp_channel_name: str | None = None
     otp_helper_package: str | None = None

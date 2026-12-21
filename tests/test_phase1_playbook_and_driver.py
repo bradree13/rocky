@@ -261,3 +261,62 @@ def test_offline_playbook_synthesizer_catches_use_email_toggle(tmp_path: Path) -
     assert "{{identity.email}}" in md_text
     assert "com.google.android.gm" in md_text
     assert "brad@example.com" not in md_text  # PII masked!
+
+
+def test_upfront_login_patterns_guide_clarification_and_playbook(tmp_path: Path) -> None:
+    from rocky_builder.recorder import LOGIN_PATTERNS, prompt_observed_slots
+
+    # 1. Option 5: pre_authenticated -> zero login steps, instant authenticated shell
+    pre_session = WalkthroughSession(
+        app_label="Home App",
+        package_name="com.example.home",
+        frames=[
+            RecordedFrame(index=0, timestamp=1.0, package_name="com.example.home", activity=".Main", redacted_xml=FORM_HOME_XML),
+        ],
+        login_pattern="pre_authenticated",
+    )
+    pre_pat = LOGIN_PATTERNS["pre_authenticated"]
+    clarified_pre = prompt_observed_slots(pre_session, slug="home", non_interactive=True, pattern=pre_pat)
+    assert clarified_pre.otp_kind == "none"
+    md_path, md_text, synth_by = synthesize_login_playbook(
+        pre_session,
+        slug="home",
+        clarified=clarified_pre,
+        out_dir=tmp_path / "home",
+        pattern=pre_pat,
+        use_agy=True,  # still instant deterministic because pre_authenticated requires no login steps
+    )
+    assert synth_by == "deterministic"
+    assert "login_pattern: pre_authenticated" in md_text
+    assert "already authenticated" in md_text.lower()
+
+    # 2. Option 4: username_gvoice -> binds Google Voice helper & uses {{identity.username}}
+    generic_user_xml = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="brad_user" resource-id="com.example.portal:id/account-input" class="android.widget.EditText" package="com.example.portal" content-desc="Account" clickable="true" password="false" bounds="[80,500][720,600]" />
+  <node index="1" text="Continue" resource-id="com.example.portal:id/continue-btn" class="android.widget.Button" package="com.example.portal" content-desc="Continue" clickable="true" password="false" bounds="[80,650][720,740]" />
+</hierarchy>"""
+    gv_session = WalkthroughSession(
+        app_label="Portal",
+        package_name="com.example.portal",
+        frames=[
+            RecordedFrame(index=0, timestamp=1.0, package_name="com.example.portal", activity=".Login", redacted_xml=generic_user_xml),
+            RecordedFrame(index=1, timestamp=2.0, package_name="com.example.portal", activity=".Home", redacted_xml=FORM_HOME_XML),
+        ],
+        login_pattern="username_gvoice",
+    )
+    gv_pat = LOGIN_PATTERNS["username_gvoice"]
+    clarified_gv = prompt_observed_slots(gv_session, slug="portal", non_interactive=True, pattern=gv_pat)
+    assert clarified_gv.otp_kind == "tablet_app"
+    assert clarified_gv.otp_helper_package == "com.google.android.apps.googlevoice"
+    _, gv_md, _ = synthesize_login_playbook(
+        gv_session,
+        slug="portal",
+        clarified=clarified_gv,
+        out_dir=tmp_path / "portal",
+        pattern=gv_pat,
+        use_agy=False,
+    )
+    assert "login_pattern: username_gvoice" in gv_md
+    assert "otp_helper_package: com.google.android.apps.googlevoice" in gv_md
+    assert "{{identity.username}}" in gv_md

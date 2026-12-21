@@ -24,6 +24,7 @@ from rocky_core.profiles import AppBindingConfig, OtpChannelConfig, RockyUserCon
 from rocky_core.viewport import app_nodes
 
 from ..redactor import LocalPhiRedactor
+from .patterns import LoginPatternSpec
 from .recipe_compiler import ClarifiedSlots, _extract_final_shell_locators
 from .walkthrough import WalkthroughSession
 
@@ -34,6 +35,7 @@ def summarize_walkthrough_trace(
     session: WalkthroughSession,
     *,
     redactor: LocalPhiRedactor | None = None,
+    pattern: LoginPatternSpec | None = None,
 ) -> dict[str, Any]:
     """Build a compact, locally PHI-redacted frame-by-frame summary for Antigravity synthesis."""
     frames_summary: list[dict[str, Any]] = []
@@ -114,6 +116,18 @@ def summarize_walkthrough_trace(
     return {
         "app_label": session.app_label,
         "package_name": session.package_name,
+        "declared_login_pattern": (
+            {
+                "id": pattern.pattern_id,
+                "description": pattern.summary,
+                "primary_slot": pattern.primary_slot,
+                "uses_password": pattern.uses_password,
+                "otp_helper_package": pattern.otp_helper_package,
+                "requires_login_steps": pattern.requires_login_steps,
+            }
+            if pattern is not None
+            else ({"id": session.login_pattern} if session.login_pattern else None)
+        ),
         "observed_otp_helper_package": session.observed_otp_helper_package,
         "frames": frames_summary,
         "heuristic_hints": observed_actions,
@@ -148,6 +162,7 @@ schema_version: '2.2'
 slug: {meta.slug}
 app_label: {meta.app_label}
 package_name: {meta.package_name}
+{f"login_pattern: {meta.login_pattern}" if meta.login_pattern else ""}
 {f"identity_name: {meta.identity_name}" if meta.identity_name else ""}
 {f"otp_channel_name: {meta.otp_channel_name}" if meta.otp_channel_name else ""}
 {f"otp_helper_package: {meta.otp_helper_package}" if meta.otp_helper_package else ""}
@@ -157,7 +172,7 @@ authenticated_shell_ids: {json.dumps(meta.authenticated_shell_ids)}
 ```
 
 RULES:
-1. Infer the TRUE human login sequence from screen-to-screen `added_ids`/`removed_ids` and `elements` (ignore noisy duplicate/loading frames like `busy`, Launcher, Recents, or Clipboard paste clicks).
+1. Honor `declared_login_pattern` as the user's stated general login direction, AND capture every extra detail observed in screen-to-screen `added_ids`/`removed_ids` and `elements` (such as mode toggles, extra prompts, or an additional 2FA step) (ignore noisy duplicate/loading frames like `busy`, Launcher, Recents, or Clipboard paste clicks).
    - Example: if Frame 0 has `login-phone-input` + `login-use-email-link` and Frame 1 switches to `login-email-input`, then Step 1 is clearly: Tap **Use Email** (`login-use-email-link`).
 2. Keep steps concise (typically 2-5 numbered steps total).
 3. Reference exact UI anchors in backticks (e.g., `` `login-use-email-link` ``, `` `login-email-input` ``, `` `login-send-code-btn` ``).
@@ -175,8 +190,12 @@ WALKTHROUGH TRACE (JSON):
 def _deterministic_steps_from_trace(
     meta: LoginPlaybookMeta,
     trace: dict[str, Any],
+    *,
+    pattern: LoginPatternSpec | None = None,
 ) -> list[str]:
     """Smart offline Markdown step synthesizer when `agy` is unavailable or `--no-agent` is set."""
+    if pattern is not None and not pattern.requires_login_steps:
+        return []
     frames = trace.get("frames", [])
     steps: list[str] = []
 
@@ -238,11 +257,16 @@ def _deterministic_steps_from_trace(
                         steps.append(step_line)
                     parts = []
                     break
-                slot = "{{identity.email}}" if "email" in hay else (
-                    "{{identity.phone}}" if "phone" in hay else (
-                        "{{secret.password}}" if ed.get("text") == "[PASSWORD]" or "pass" in hay else "{{identity.username}}"
-                    )
-                )
+                if ed.get("text") == "[PASSWORD]" or "pass" in hay:
+                    slot = "{{secret.password}}"
+                elif "email" in hay:
+                    slot = "{{identity.email}}"
+                elif "phone" in hay or "mobile" in hay:
+                    slot = "{{identity.phone}}"
+                elif pattern is not None and pattern.primary_slot:
+                    slot = "{{" + pattern.primary_slot + "}}"
+                else:
+                    slot = "{{identity.username}}"
                 ed_anchor = f" (`{ed['id']}`)" if ed.get("id") else ""
                 parts.append(f"enter `{slot}` into **{ed.get('desc') or ed.get('id') or 'input'}**{ed_anchor}")
 
@@ -283,6 +307,7 @@ def synthesize_login_playbook(
     clarified: ClarifiedSlots,
     out_dir: Path,
     redactor: LocalPhiRedactor | None = None,
+    pattern: LoginPatternSpec | None = None,
     use_agy: bool = True,
     model: str | None = None,
     bind_config_path: Path | None = None,
@@ -302,7 +327,7 @@ def synthesize_login_playbook(
             encoding="utf-8",
         )
 
-    trace = summarize_walkthrough_trace(session, redactor=redactor)
+    trace = summarize_walkthrough_trace(session, redactor=redactor, pattern=pattern)
     (out_dir / "walkthrough_trace.json").write_text(
         json.dumps(trace, indent=2) + "\n",
         encoding="utf-8",
@@ -316,9 +341,10 @@ def synthesize_login_playbook(
         slug=slug,
         app_label=session.app_label,
         package_name=session.package_name,
+        login_pattern=(pattern.pattern_id if pattern else session.login_pattern),
         identity_name=clarified.identity_name,
         otp_channel_name=clarified.otp_channel_name,
-        otp_helper_package=clarified.otp_helper_package or session.observed_otp_helper_package,
+        otp_helper_package=clarified.otp_helper_package or session.observed_otp_helper_package or (pattern.otp_helper_package if pattern else None),
         otp_sender_hint=clarified.otp_sender_hint,
         entry_intent_url=clarified.entry_intent_url,
         authenticated_shell_ids=shell_ids,
@@ -348,7 +374,7 @@ def synthesize_login_playbook(
     synthesizer_used = "deterministic"
     markdown_text: str | None = None
 
-    if use_agy and find_agy_binary() is not None:
+    if use_agy and (pattern is None or pattern.requires_login_steps) and find_agy_binary() is not None:
         if on_progress:
             on_progress("Synthesizing clean login.md playbook with Antigravity (`agy`)...")
         prompt = _build_synthesis_prompt(meta, trace)
@@ -368,7 +394,7 @@ def synthesize_login_playbook(
                     tmp_path.unlink(missing_ok=True)
 
     if markdown_text is None:
-        steps = _deterministic_steps_from_trace(meta, trace)
+        steps = _deterministic_steps_from_trace(meta, trace, pattern=pattern)
         shell_desc = (
             "Main navigation indicators are visible: " + ", ".join(f"`{sid}`" for sid in shell_ids)
             if shell_ids

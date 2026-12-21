@@ -112,6 +112,7 @@ class WalkthroughSession(BaseModel):
     actions: list[ObservedAction] = Field(default_factory=list)
     observed_slots: list[SlotGuess] = Field(default_factory=list)
     observed_otp_helper_package: str | None = None
+    login_pattern: str | None = None
 
 
 def node_to_selector_chain(node: UiNode) -> list[Locator]:
@@ -491,4 +492,17 @@ class PassiveWalkthroughRecorder:
             actions=actions,
             observed_slots=observed_slots,  # type: ignore[arg-type]
             observed_otp_helper_package=observed_helper_pkg,
+        )
+
+    def capture_authenticated_shell(self, *, login_pattern: str = "pre_authenticated") -> WalkthroughSession:
+        """Capture a single authenticated screen snapshot when no automated login is needed."""
+        frame, _ = self._snapshot(0)
+        return WalkthroughSession(
+            package_name=self.package_name,
+            app_label=self.app_label,
+            frames=[frame],
+            actions=[],
+            observed_slots=[],
+            observed_otp_helper_package=None,
+            login_pattern=login_pattern,
         )

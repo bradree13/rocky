@@ -29,6 +29,8 @@ from rocky_core.viewport import app_nodes, filter_non_system_nodes
 
 from .recorder import (
     PassiveWalkthroughRecorder,
+    get_login_pattern,
+    prompt_login_pattern,
     prompt_observed_slots,
     synthesize_login_playbook,
 )
@@ -175,6 +177,11 @@ def cmd_watch_login(
     deep_link: str | None = typer.Option(None, "--deep-link", help="Optional ACTION_VIEW deep link to open first"),
     poll_interval: float = typer.Option(0.55, "--poll", help="UI snapshot polling interval (seconds)"),
     no_touch_stream: bool = typer.Option(False, "--no-touch-stream", help="Disable adb getevent touch capture"),
+    pattern: str | None = typer.Option(
+        None,
+        "--pattern",
+        help="General login pattern (password|email_gmail|phone_gvoice|username_gvoice|pre_authenticated|custom)",
+    ),
     no_agent: bool = typer.Option(False, "--no-agent", help="Synthesize login.md offline without Antigravity"),
     model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
@@ -209,16 +216,13 @@ def cmd_watch_login(
     ]
     redactor = LocalPhiRedactor(known_names=known_names)
 
-    console.print(
-        Panel.fit(
-            f"[bold cyan]Watching {app_label}[/bold cyan] ([dim]{pkg}[/dim]) on "
-            f"[bold]{report.model}[/bold] ({report.resolution}, {report.clock_format})\n\n"
-            "Go ahead and sign into the app on your tablet like you normally do.\n"
-            "Passwords are masked automatically and never stored in logs or traces.\n\n"
-            "[bold green]Press ENTER here once you are signed in and on the main screen.[/bold green]",
-            title="Rocky Bridge — Show Me How to Sign In",
+    chosen_pattern = get_login_pattern(pattern) if pattern else prompt_login_pattern(app_label)
+    if chosen_pattern is None:
+        err_console.print(
+            f"[red]Unknown --pattern {pattern!r}.[/red] "
+            "Valid: password, email_gmail, phone_gvoice, username_gvoice, pre_authenticated, custom"
         )
-    )
+        raise typer.Exit(code=2)
 
     recorder = PassiveWalkthroughRecorder(
         dev,
@@ -229,19 +233,49 @@ def cmd_watch_login(
         enable_touch_stream=not no_touch_stream,
         on_event=lambda msg: console.print(f"[dim]{msg}[/dim]"),
     )
-    session = recorder.record_until_enter()
 
-    console.print(
-        f"\n[bold green]Captured {len(session.frames)} screen(s) and {len(session.actions)} sign-in action(s).[/bold green]"
-    )
-    if not session.actions:
-        console.print("[cyan]No login steps observed — recording authenticated shell for pre-authenticated access.[/cyan]")
+    if not chosen_pattern.requires_login_steps:
+        console.print(
+            Panel.fit(
+                f"[bold cyan]{app_label}[/bold cyan] ([dim]{pkg}[/dim]) — [bold]No automated login needed[/bold]\n\n"
+                "Make sure the app is already signed in and showing its main screen on your tablet.\n"
+                "[bold green]Press ENTER here to capture the logged-in screen.[/bold green]",
+                title="Rocky Bridge — Pre-Authenticated Capture",
+            )
+        )
+        try:
+            input()
+        except EOFError:
+            pass
+        session = recorder.capture_authenticated_shell(login_pattern=chosen_pattern.pattern_id)
+        console.print(
+            "[bold green]Captured authenticated shell (no login steps required).[/bold green]"
+        )
+    else:
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Watching {app_label}[/bold cyan] ([dim]{pkg}[/dim]) on "
+                f"[bold]{report.model}[/bold] ({report.resolution}, {report.clock_format})\n"
+                f"[bold]Selected Direction:[/bold] {chosen_pattern.label}\n\n"
+                "Go ahead and sign into the app on your tablet — Rocky will monitor every screen\n"
+                "to capture extra steps (like mode toggles, popups, or additional verification).\n"
+                "Passwords are masked automatically and never stored in logs or traces.\n\n"
+                "[bold green]Press ENTER here once you are signed in and on the main screen.[/bold green]",
+                title="Rocky Bridge — Show Me How to Sign In",
+            )
+        )
+        session = recorder.record_until_enter()
+        session.login_pattern = chosen_pattern.pattern_id
+        console.print(
+            f"\n[bold green]Captured {len(session.frames)} screen(s) and {len(session.actions)} sign-in action(s).[/bold green]"
+        )
 
     clarified = prompt_observed_slots(
         session,
         slug=resolved_slug,
         user_config=cfg,
         entry_intent_url=deep_link,
+        pattern=chosen_pattern,
     )
     md_path, md_text, synth_by = synthesize_login_playbook(
         session,
@@ -249,6 +283,7 @@ def cmd_watch_login(
         clarified=clarified,
         out_dir=target_dir,
         redactor=redactor,
+        pattern=chosen_pattern,
         use_agy=not no_agent,
         model=model,
         bind_config_path=config_path,

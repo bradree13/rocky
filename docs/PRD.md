@@ -84,6 +84,9 @@ The v1 prototype of Rocky Bridge proved the shared runtime (`rocky-core`), Andro
    - *Already signed in (0 login steps recorded)?* -> *"Looks like this app stays signed in on the tablet—skipping login automation!"*
 6. Rocky compiles a deterministic **`LoginRecipe`** (`login_recipe.yaml`) capturing the exact observed screen-to-screen login state machine and authenticated-shell fingerprint.
 
+
+> **Upfront General Login Direction (`watch-login` Step 0):** Before passively recording, Rocky asks 1 plain-English multiple-choice question about the general sign-in pattern *(1. Username + password; 2. Email + Gmail code; 3. Phone + Google Voice SMS; 4. Username + Google Voice SMS; 5. Manual/already signed in — no login needed; 6. Custom)*. Rocky then monitors the live walkthrough to capture every extra detail (mode toggles like *Use Email*, popups, exact anchors, or unexpected 2FA) and feeds both the declared direction and redacted trace into `login.md` synthesis. Option 5 skips login recording and captures the authenticated shell immediately.
+
 #### v2.2 Upgrade — Human-Editable Markdown Playbook (`login.md`) + Option B Hybrid Execution
 Heuristic XML-diff compilers occasionally mis-infer edge cases (such as toggling *"Use Email"* vs. *"Use Phone"* before typing an address) and emit opaque YAML selector trees that are hard for a user to inspect or fix. Rocky Bridge v2.2 upgrades Stage 1 to **Option B — Markdown Source of Truth + Antigravity Direct Replay/Heal + Locked Deterministic Fast-Path**:
 

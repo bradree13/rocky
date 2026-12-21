@@ -14,6 +14,7 @@ from rocky_core.secrets import SecretStore
 from rocky_core.selectors import Locator
 from rocky_core.viewport import app_nodes, sort_visual
 
+from .patterns import LoginPatternSpec
 from .walkthrough import GENERIC_ANDROID_IDS, UUID_RE, WalkthroughSession
 
 
@@ -39,14 +40,23 @@ def prompt_observed_slots(
     otp_channel_name: str | None = None,
     otp_sender_hint: str | None = None,
     entry_intent_url: str | None = None,
+    pattern: LoginPatternSpec | None = None,
 ) -> ClarifiedSlots:
-    """Ask ONLY 1-3 plain-English follow-up questions strictly for slots observed in the walkthrough."""
+    """Ask ONLY remaining follow-up questions not already answered by the upfront general login pattern."""
     cfg = user_config or RockyUserConfig.load()
     secrets = secret_store or SecretStore()
     slots = set(session.observed_slots)
 
-    # Zero login steps observed -> app stays signed in!
-    if not session.actions:
+    if pattern is not None:
+        if pattern.primary_slot:
+            slots.add(pattern.primary_slot)  # type: ignore[arg-type]
+        if pattern.uses_password:
+            slots.add("secret.password")
+        if pattern.otp_helper_package:
+            slots.add("otp_code")
+
+    # Option 5 (pre-authenticated) or zero login steps & no login pattern -> app stays signed in!
+    if (pattern is not None and not pattern.requires_login_steps) or (not session.actions and pattern is None):
         return ClarifiedSlots(
             identity_name=identity_name or (next(iter(cfg.identities)) if len(cfg.identities) == 1 else None),
             entry_intent_url=entry_intent_url,
@@ -58,7 +68,7 @@ def prompt_observed_slots(
     )
     if needs_identity and chosen_identity is None:
         id_keys = list(cfg.identities.keys())
-        if non_interactive:
+        if non_interactive or len(id_keys) == 1:
             chosen_identity = id_keys[0] if id_keys else None
         elif id_keys:
             choices = [
@@ -84,11 +94,23 @@ def prompt_observed_slots(
 
     otp_kind: OtpKind = "none"
     chosen_otp_channel = otp_channel_name
-    chosen_helper_pkg = session.observed_otp_helper_package
+    declared_helper = pattern.otp_helper_package if pattern else None
+    # Prefer an actually observed helper app during walkthrough, falling back to upfront declared helper
+    chosen_helper_pkg = session.observed_otp_helper_package or declared_helper
     chosen_sender = otp_sender_hint
     if "otp_code" in slots or chosen_helper_pkg:
         identity = cfg.identities.get(chosen_identity) if chosen_identity else None
-        if non_interactive:
+        # If the user already declared Gmail/Google Voice upfront and didn't override via otp_channel_name,
+        # skip the redundant "Where did that code arrive?" menu and only ask optional sender hint.
+        if declared_helper and not chosen_otp_channel and not non_interactive:
+            otp_kind = "tablet_app"
+            hint = questionary.text(
+                f"Using on-tablet {friendly_helper_name(chosen_helper_pkg or declared_helper)}. "
+                "Optional sender keyword or shortcode hint (blank to auto-match):",
+                default="",
+            ).ask()
+            chosen_sender = (hint or "").strip() or None
+        elif non_interactive:
             if chosen_helper_pkg and not chosen_otp_channel:
                 otp_kind = "tablet_app"
             elif chosen_otp_channel and chosen_otp_channel in cfg.otp_channels:
