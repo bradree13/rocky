@@ -365,7 +365,7 @@ def synthesize_login_playbook(
         existing = cfg.apps.get(slug)
         cfg.apps[slug] = AppBindingConfig(
             identity=meta.identity_name or (existing.identity if existing else default_ident),
-            password_ref=existing.password_ref if existing else None,
+            password_ref=clarified.password_secret_ref or (existing.password_ref if existing else None),
             otp_channel=channel_name or (existing.otp_channel if existing else None),
             device=existing.device if existing else None,
         )

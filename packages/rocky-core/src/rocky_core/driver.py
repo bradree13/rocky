@@ -300,7 +300,8 @@ class RockyTabletDriver:
         binding = cfg.apps.get(slug)
 
         if slot == "secret.password":
-            ref = (binding.password_ref if binding and binding.password_ref else None) or f"vault:rocky/{slug}/password"
+            ident_for_pw = identity_name or (binding.identity if binding and binding.identity else None) or "default"
+            ref = (binding.password_ref if binding and binding.password_ref else None) or f"vault:{slug}/{ident_for_pw}"
             val = SecretStore().resolve(ref)
             if not val:
                 return None, f"Password for '{slug}' (ref={ref}) not found in Rocky SecretStore."
