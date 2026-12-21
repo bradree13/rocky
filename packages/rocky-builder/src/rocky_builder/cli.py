@@ -736,7 +736,7 @@ def cmd_explore(
         disc_dir=disc_dir,
         about=about,
         goals=goals,
-        interactive=(not no_prompt and not rescan),
+        interactive=(not no_prompt and not (isinstance(rescan, str) and bool(rescan.strip()))),
     )
 
     console.print(
@@ -763,7 +763,8 @@ def cmd_explore(
     )
     graph_path = disc_dir / "app_graph.json"
     cat_path = disc_dir / "catalog.json"
-    missing_hints = [h.strip() for h in (rescan or "").split(",") if h.strip()]
+    rescan_str = rescan if isinstance(rescan, str) else ""
+    missing_hints = [h.strip() for h in rescan_str.split(",") if h.strip()]
     existing_cat = FeatureCatalog.load(cat_path) if (missing_hints and cat_path.is_file()) else None
 
     if missing_hints and graph_path.is_file():
@@ -929,6 +930,7 @@ def cmd_discover(
         about=about,
         goals=goals,
         no_prompt=no_prompt,
+        rescan=None,
         no_agent=no_agent,
         model=model,
         config_path=config_path,

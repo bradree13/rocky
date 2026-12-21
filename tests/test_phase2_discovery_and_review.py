@@ -746,3 +746,69 @@ def test_initial_user_guidance_prioritizes_desired_features_during_scan(tmp_path
     md_text = cat_md.read_text(encoding="utf-8")
     assert "Healthcare clinic portal" in md_text
     assert "lab results" in md_text
+
+
+def test_cli_discover_command_runs_cleanly_via_typer_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `rocky discover` invokes explore + review cleanly via Typer without OptionInfo leaks."""
+    from rocky_builder.cli import app
+    from rocky_core.adb_doctor import AdbDoctorReport
+    from typer.testing import CliRunner
+
+    monkeypatch.chdir(tmp_path)
+    fake_report = AdbDoctorReport(
+        ok=True,
+        code="READY",
+        message="Ready",
+        adb_path="/usr/bin/adb",
+        connected_devices=["192.168.1.251:5555"],
+        selected_serial="192.168.1.251:5555",
+        foreground_package=PKG,
+        model="P35_ROW",
+        resolution="800x1280",
+        clock_format="24h",
+    )
+
+    fake_dev = MagicMock()
+    fake_dev.current_app.return_value = (PKG, ".Main")
+    fake_dev.dump_xml.return_value = _xml_doc(
+        _xnode(rid="hdr_home", text="Demo Home", bounds="[40,80][760,140]")
+        + _xnode(rid="btn_place_order", text="Place Order", clickable=True, bounds="[40,360][760,440]")
+    )
+    fake_dev.dump_nodes.side_effect = lambda: parse_hierarchy(fake_dev.dump_xml())
+
+    cfg_path = tmp_path / "config.yaml"
+    pol_path = tmp_path / "policies.yaml"
+
+    def _mk_sel(*a, **kw):
+        m = MagicMock()
+        m.ask.return_value = "auto_approved"
+        return m
+
+    def _mk_text(*a, **kw):
+        m = MagicMock()
+        m.ask.return_value = ""
+        return m
+
+    runner = CliRunner()
+    with (
+        patch("rocky_builder.cli.run_adb_doctor", return_value=fake_report),
+        patch("rocky_builder.cli.AndroidDevice", return_value=fake_dev),
+        patch("rocky_builder.interview.feature_review.questionary.select", side_effect=_mk_sel),
+        patch("rocky_builder.interview.feature_review.questionary.text", side_effect=_mk_text),
+    ):
+        res = runner.invoke(
+            app,
+            [
+                "discover",
+                "--target",
+                "192.168.1.251:5555",
+                "--no-prompt",
+                "--no-agent",
+                "--config",
+                str(cfg_path),
+                "--policies",
+                str(pol_path),
+            ],
+        )
+    assert res.exit_code == 0, f"rocky discover crashed: {res.output}\n{res.exception}"
+    assert (tmp_path / ".rocky-work" / PKG / "mcp_spec.md").is_file()
