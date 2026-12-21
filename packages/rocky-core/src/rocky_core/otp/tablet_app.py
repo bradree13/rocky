@@ -282,19 +282,36 @@ class OnTabletOtpProvider:
 
         return fresh_hint_matches or fresh_other or undated_hint_matches
 
+    def _display_dims(self, nodes: Sequence[UiNode]) -> tuple[int, int, int, int]:
+        """Return `(width, height, top_y, bottom_y)` safely even on sparse XML trees."""
+        anodes = app_nodes(nodes, self.helper_package)
+        vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
+        w, h = vp.screen_width, vp.screen_height
+        if hasattr(self.device, "screen_size"):
+            try:
+                dw, dh = self.device.screen_size()
+                if dw > 0 and dh > 0:
+                    w, h = dw, dh
+            except Exception:
+                pass
+        w = max(w, 800)
+        h = max(h, 1280)
+        top_y = min(vp.top_y, int(h * 0.20))
+        bottom_y = max(vp.bottom_y, int(h * 0.85))
+        return w, h, top_y, bottom_y
+
     def _pull_to_refresh(self, nodes: Sequence[UiNode]) -> None:
         """Gently pull down the inbox list so Gmail / Google Voice syncs the latest message."""
         if self._is_totp_app():
             return
         try:
-            anodes = app_nodes(nodes, self.helper_package)
-            vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
-            cx = vp.screen_width // 2
-            y1 = max(vp.top_y + 80, int(vp.screen_height * 0.24))
-            y2 = min(vp.bottom_y - 80, int(vp.screen_height * 0.62))
+            w, h, top_y, bottom_y = self._display_dims(nodes)
+            cx = w // 2
+            y1 = max(top_y + 80, int(h * 0.24))
+            y2 = min(bottom_y - 80, int(h * 0.68))
             if y2 > y1 + 100 and hasattr(self.device, "swipe"):
                 self.device.swipe(cx, y1, cx, y2, duration=0.35)
-                time.sleep(1.2)
+                time.sleep(1.5)
         except Exception:
             pass
 
@@ -303,19 +320,121 @@ class OnTabletOtpProvider:
         if self._is_totp_app():
             return
         try:
-            anodes = app_nodes(nodes, self.helper_package)
-            vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
-            cx = vp.screen_width // 2
-            y_start = min(vp.bottom_y - 100, int(vp.screen_height * 0.78))
-            y_end = max(vp.top_y + 100, int(vp.screen_height * 0.25))
+            w, h, top_y, bottom_y = self._display_dims(nodes)
+            cx = w // 2
+            y_start = min(bottom_y - 80, int(h * 0.78))
+            y_end = max(top_y + 80, int(h * 0.25))
             if y_start > y_end + 100 and hasattr(self.device, "swipe"):
                 self.device.swipe(cx, y_start, cx, y_end, duration=0.30)
                 time.sleep(0.8)
         except Exception:
             pass
 
+    def _tap_new_messages_banner(self, nodes: Sequence[UiNode]) -> bool:
+        """Tap Gmail/SMS 'New messages' / 'Show' / 'Refresh' popup banner if visible."""
+        anodes = app_nodes(nodes, self.helper_package)
+        has_new_msg_text = any(
+            any(
+                phrase in (n.label or "").lower()
+                for phrase in ("new message", "new email", "new mail", "new text", "newer message")
+            )
+            for n in anodes
+        )
+        for n in sort_visual(anodes):
+            if not n.clickable or not n.enabled:
+                continue
+            low_lbl = (n.label or "").strip().lower()
+            low_id = (n.short_id or "").strip().lower()
+            if any(
+                phrase in low_lbl
+                for phrase in ("new message", "new email", "new mail", "show new", "load new", "refresh", "reload")
+            ):
+                self._emit(f"  Tapping '{n.label}' banner to reveal new messages...")
+                self.device.tap_node(n, pause=1.4)
+                return True
+            if has_new_msg_text and (
+                low_lbl in {"show", "view", "update", "load", "refresh", "see new"}
+                or any(tok in low_id for tok in ("snackbar_action", "new_message", "banner_action"))
+            ):
+                self._emit(f"  Tapping '{n.label or n.short_id}' on new-messages popup...")
+                self.device.tap_node(n, pause=1.4)
+                return True
+        return False
+
+    def _is_in_detail_view(self, nodes: Sequence[UiNode]) -> UiNode | None:
+        """Return the top-bar Back/Navigate-Up node (or truthy sentinel) if stuck inside an old thread."""
+        anodes = app_nodes(nodes, self.helper_package)
+        vp = ViewportMetrics.from_nodes(anodes, package_name=self.helper_package)
+        detail_ids = (
+            "subject_and_folder_view",
+            "conversation_webview",
+            "message_header",
+            "reply_button",
+            "reply_all_button",
+            "forward_button",
+            "compose_message_text",
+            "send_message_button",
+        )
+        nav_up_node: UiNode | None = None
+        has_detail_marker = False
+        for n in anodes:
+            low_id = (n.short_id or "").lower()
+            low_desc = (n.content_desc or "").strip().lower()
+            if any(marker in low_id for marker in detail_ids):
+                has_detail_marker = True
+            if (
+                n.clickable
+                and n.bounds[1] <= int(vp.screen_height * 0.16)
+                and (
+                    low_desc in {"navigate up", "back", "go back", "up"}
+                    or low_id in {"back", "navigate_up", "up_button"}
+                )
+            ):
+                nav_up_node = n
+        if nav_up_node is not None:
+            return nav_up_node
+        if has_detail_marker:
+            # Return a dummy truthy indicator? No, return None here and handle via press_back below
+            return UiNode(
+                text="__press_back__",
+                content_desc="",
+                resource_id="",
+                class_name="",
+                package=self.helper_package,
+                clickable=False,
+                enabled=False,
+                checked=False,
+                focused=False,
+                password=False,
+                hint="",
+                bounds=(0, 0, 0, 0),
+            )
+        return None
+
+    def _ensure_inbox_list(self, nodes: Sequence[UiNode]) -> list[UiNode]:
+        """If helper app resumed inside an old opened email/conversation, back out to main inbox list."""
+        if self._is_totp_app():
+            return list(nodes)
+        cur_nodes = list(nodes)
+        for _ in range(2):
+            back_target = self._is_in_detail_view(cur_nodes)
+            if back_target is None:
+                break
+            self._emit(f"  Returning to main {friendly_helper_name(self.helper_package)} inbox list...")
+            if back_target.text == "__press_back__":
+                self.device.press_back(pause=1.0)
+            else:
+                self.device.tap_node(back_target, pause=1.0)
+            # Ensure we stayed inside helper_package
+            if hasattr(self.device, "current_app"):
+                cur_pkg, _ = self.device.current_app()
+                if cur_pkg and cur_pkg != self.helper_package:
+                    self.device.launch_app(self.helper_package, stop_first=False, wait=1.5)
+            cur_nodes = self.device.dump_nodes()
+        return cur_nodes
+
     def _check_helper_app_ui(self, *, requested_at: datetime) -> OtpCode | None:
-        """Stage B: Launch helper_package, refresh, inspect ONLY fresh messages after login start, return."""
+        """Stage B: Launch helper_package, return to inbox if needed, tap 'New messages' / pull-to-refresh, read fresh code."""
         self._emit(
             f"  Opening {friendly_helper_name(self.helper_package)} directly on tablet to check for fresh code..."
         )
@@ -324,16 +443,42 @@ class OnTabletOtpProvider:
             self.device.launch_app(self.helper_package, stop_first=False, wait=1.8)
             nodes = self.device.dump_nodes()
 
-            # Pull-to-refresh inbox so Gmail / Google Voice fetches the newest message
-            self._pull_to_refresh(nodes)
-            nodes = self.device.dump_nodes()
-
             # TOTP authenticator apps show live rotating codes directly without message rows
             if self._is_totp_app():
                 code = self._extract_newest_code_from_thread(nodes, requested_at=requested_at, row_was_fresh=True)
                 if code:
                     return OtpCode(code=code, source=f"tablet_app:{self.helper_package}", sender=self.helper_package)
                 return None
+
+            # 1. If a "New messages" / "Show" popup is already visible, tap it first!
+            if self._tap_new_messages_banner(nodes):
+                nodes = self.device.dump_nodes()
+                # If tapping the banner inside an active thread revealed a fresh code immediately, grab it!
+                if self._is_in_detail_view(nodes) is not None:
+                    self._scroll_thread_to_bottom(nodes)
+                    nodes = self.device.dump_nodes()
+                    direct_code = self._extract_newest_code_from_thread(
+                        nodes,
+                        requested_at=requested_at,
+                        row_was_fresh=False,
+                    )
+                    if direct_code:
+                        return OtpCode(
+                            code=direct_code,
+                            source=f"tablet_app:{self.helper_package}",
+                            sender=self.helper_package,
+                        )
+
+            # 2. If Gmail/SMS resumed inside an old email/thread, navigate back to the main inbox list first!
+            nodes = self._ensure_inbox_list(nodes)
+
+            # 3. Pull-to-refresh the main inbox list so Gmail / Google Voice syncs brand-new messages
+            self._pull_to_refresh(nodes)
+            nodes = self.device.dump_nodes()
+
+            # 4. If refreshing triggered a "New messages" / "Show" pill at the top/bottom, tap it too!
+            if self._tap_new_messages_banner(nodes):
+                nodes = self.device.dump_nodes()
 
             # Find fresh inbox/message rows matching sender/app hints
             candidates = self._find_fresh_matching_rows(nodes, requested_at=requested_at)

@@ -369,3 +369,99 @@ def test_gmail_stage_b_rejects_stale_emails_and_picks_newest_bottom_code_in_thre
     gv_found = gv.pick_code_from_threads(fresh_threads, requested_at=login_start)
     assert gv_found is not None
     assert gv_found.code == "776655"
+
+
+def test_gmail_stuck_in_old_thread_backs_out_and_handles_new_messages_popup() -> None:
+    """If Gmail resumes inside an old email or shows a 'New messages' popup, Rocky handles both and gets the fresh code."""
+    login_start = datetime(2026, 12, 20, 17, 32, 0)
+
+    class _StuckGmailDevice:
+        def __init__(self) -> None:
+            self.active_pkg = FORM_PKG
+            self.state = "old_thread"  # Gmail was left open inside an old email from 16:30!
+            self.refreshed = False
+
+        def shell(self, cmd: str) -> str:
+            return ""
+
+        def current_app(self) -> tuple[str | None, str | None]:
+            return self.active_pkg, ".Main"
+
+        def launch_app(self, pkg: str | None = None, *, stop_first: bool = False, wait: float = 0.0) -> None:
+            del stop_first, wait
+            self.active_pkg = pkg or self.active_pkg
+
+        def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: float = 0.35) -> None:
+            del x1, x2, duration
+            # Pull-to-refresh swipe (downward) on inbox triggers "New messages" / fresh row!
+            if self.state == "inbox_stale" and y2 > y1:
+                self.refreshed = True
+                self.state = "inbox_banner"
+
+        def tap_node(self, node: UiNode, pause: float = 0.0) -> None:
+            del pause
+            desc_low = (node.content_desc or "").lower()
+            lbl_low = (node.label or "").lower()
+            if desc_low == "navigate up":
+                self.state = "inbox_stale"
+            elif "show" in lbl_low or "new message" in lbl_low:
+                self.state = "inbox_fresh"
+            elif node.short_id == "conv_new":
+                self.state = "fresh_thread"
+
+        def press_back(self, pause: float = 0.0) -> None:
+            del pause
+            if self.state in ("old_thread", "fresh_thread"):
+                self.state = "inbox_stale"
+
+        def dump_nodes(self) -> list[UiNode]:
+            if self.state == "old_thread":
+                return parse_hierarchy(
+                    _xml_doc(
+                        _xnode(pkg=GMAIL_PKG, cls="android.widget.ImageButton", rid="up_btn", desc="Navigate up", clickable=True, bounds="[0,40][96,136]")
+                        + _xnode(pkg=GMAIL_PKG, rid="subject_and_folder_view", text="Your Form Health login code", bounds="[20,160][780,220]")
+                        + _xnode(pkg=GMAIL_PKG, text="Form Health Notifications 16:30", bounds="[20,240][780,290]")
+                        + _xnode(pkg=GMAIL_PKG, text="Your login code is 111111", bounds="[20,300][780,360]")
+                    )
+                )
+            if self.state == "inbox_stale":
+                return parse_hierarchy(
+                    _xml_doc(
+                        _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_old", text="Form Health Notifications | Your login code | 16:30", clickable=True, bounds="[20,200][780,310]")
+                    )
+                )
+            if self.state == "inbox_banner":
+                return parse_hierarchy(
+                    _xml_doc(
+                        _xnode(pkg=GMAIL_PKG, text="New messages", bounds="[40,1080][400,1140]")
+                        + _xnode(pkg=GMAIL_PKG, cls="android.widget.Button", rid="snackbar_action", text="Show", clickable=True, bounds="[560,1080][760,1140]")
+                        + _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_old", text="Form Health Notifications | Your login code | 16:30", clickable=True, bounds="[20,200][780,310]")
+                    )
+                )
+            if self.state == "inbox_fresh":
+                return parse_hierarchy(
+                    _xml_doc(
+                        _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_new", text="Form Health Notifications | Your login code | 17:33", clickable=True, bounds="[20,200][780,310]")
+                        + _xnode(pkg=GMAIL_PKG, cls="android.view.ViewGroup", rid="conv_old", text="Form Health Notifications | Your login code | 16:30", clickable=True, bounds="[20,330][780,440]")
+                    )
+                )
+            return parse_hierarchy(
+                _xml_doc(
+                    _xnode(pkg=GMAIL_PKG, cls="android.widget.ImageButton", rid="up_btn", desc="Navigate up", clickable=True, bounds="[0,40][96,136]")
+                    + _xnode(pkg=GMAIL_PKG, text="Form Health Notifications 17:33", bounds="[20,520][780,570]")
+                    + _xnode(pkg=GMAIL_PKG, text="Your login code is 554433", bounds="[20,580][780,640]")
+                )
+            )
+
+    dev = _StuckGmailDevice()
+    provider = OnTabletOtpProvider(
+        dev,  # type: ignore[arg-type]
+        helper_package=GMAIL_PKG,
+        target_package=FORM_PKG,
+        keyword_hints=("Form Health",),
+        notification_grace_seconds=0.0,
+    )
+    found = provider._check_helper_app_ui(requested_at=login_start)
+    assert dev.refreshed is True
+    assert found is not None
+    assert found.code == "554433"
