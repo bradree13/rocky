@@ -10,13 +10,3 @@ bridges:
     forbidden_count: 0
     status: phase_b_ready
     updated_at: '2026-12-21T04:00:32.277614+00:00'
-  included-health:
-    mcp_name: included-health
-    apk_package: com.grandroundshealth.m
-    app_label: Included Health
-    bridge_dir: included-health
-    tier1_tool_count: 9
-    tier2_tool_count: 1
-    forbidden_count: 0
-    status: phase_b_ready
-    updated_at: '2026-12-21T04:02:54.330699+00:00'
