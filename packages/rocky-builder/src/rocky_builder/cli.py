@@ -28,7 +28,16 @@ from rocky_core.profiles import (
 from rocky_core.viewport import app_nodes, filter_non_system_nodes
 
 from rocky_core.playbook import parse_login_playbook
+from rocky_core.library_loader import (
+    find_repo_library_dir,
+    list_library_bridges,
+    load_bridge_module,
+    resolve_bridge_dir,
+)
 from rocky_core.policies import DEFAULT_POLICIES_PATH
+
+from .codegen import StaticBridgeValidator, scaffold_tier1_bridge
+from .verifier import run_bounded_repair, run_live_smoke_test
 
 from .discovery import AppGraph, DiscoveryGuidance, FeatureCatalog, SafeAppExplorer, build_feature_catalog
 from .interview import run_feature_review
@@ -943,6 +952,184 @@ def cmd_discover(
         config_path=config_path,
         policies_path=policies_path,
     )
+
+
+
+
+def _resolve_spec_md_path(app_ref: str, cfg: RockyUserConfig) -> Path:
+    p = Path(app_ref)
+    if p.is_file():
+        return p
+    if p.is_dir() and (p / "mcp_spec.md").is_file():
+        return p / "mcp_spec.md"
+    work_dir, _, _, _ = _resolve_work_dir_and_meta(app_ref, foreground_pkg=None, cfg=cfg)
+    cand = work_dir / "mcp_spec.md"
+    if cand.is_file():
+        return cand
+    raise FileNotFoundError(
+        f"No mcp_spec.md found for {app_ref!r} (checked {cand}). Run `uv run rocky discover` first."
+    )
+
+
+@app.command("build")
+def cmd_build(
+    app_ref: str = typer.Argument(
+        ...,
+        help="Path to mcp_spec.md, .rocky-work/<apk>, APK package name, or MCP server name",
+    ),
+    library_dir: Path | None = typer.Option(None, "--library-dir", help="Target Rocky library/ directory"),
+    refine: bool = typer.Option(False, "--refine", help="Use Antigravity to refine domain-specific parsers in tier1_safe.py"),
+    no_agent: bool = typer.Option(False, "--no-agent", help="Disable Antigravity refinement and auto-repair"),
+    smoke: bool = typer.Option(False, "--smoke", help="Also run live read-only smoke test on the connected tablet"),
+    target: str | None = typer.Option(None, "--target", help="USB serial or Wi-Fi host:port (for --smoke)"),
+    model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+) -> None:
+    """Stage 4 (Build Phase A): Generate, validate, test, and register a Tier 1 Safe MCP server from mcp_spec.md."""
+    cfg = RockyUserConfig.load(config_path)
+    try:
+        spec_md = _resolve_spec_md_path(app_ref, cfg)
+    except FileNotFoundError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+
+    target_lib = library_dir or find_repo_library_dir()
+    console.print(f"[cyan]Building Tier 1 MCP bridge from[/cyan] {spec_md} -> [bold]{target_lib}[/bold]")
+
+    scaffold_res = scaffold_tier1_bridge(
+        spec_md,
+        library_dir=target_lib,
+        use_agy_refine=(refine and not no_agent),
+        model=model,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
+    console.print(
+        f"[green]Scaffolded[/green] `{scaffold_res.mcp_name}` ({scaffold_res.apk_package}) -> "
+        f"{scaffold_res.bridge_dir} "
+        f"(tier1_tools={len(scaffold_res.tier1_tools)}, forbidden_excluded={len(scaffold_res.skipped_forbidden)}, "
+        f"fixtures={scaffold_res.fixtures_copied}, loc={scaffold_res.total_python_loc})"
+    )
+
+    verify_res = run_bounded_repair(
+        scaffold_res.bridge_dir,
+        max_iterations=3,
+        allow_agy_repair=not no_agent,
+        model=model,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
+    if not verify_res.ok:
+        err_console.print(
+            f"[red]Build verification FAILED after {verify_res.iterations_used} iteration(s).[/red]"
+        )
+        for issue in verify_res.validation.errors:
+            err_console.print(f"  - [{issue.code}] {issue.file}:{issue.line or '?'}: {issue.message}")
+        if not verify_res.pytest_ok:
+            err_console.print(verify_res.pytest_output[-1500:])
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]Static AST + Flat-Schema + Golden Pytest PASSED![/bold green] "
+        f"(tools={len(verify_res.validation.registered_tools)}, loc={verify_res.validation.total_loc}, "
+        f"iterations={verify_res.iterations_used})"
+    )
+
+    if smoke:
+        resolved_target = _resolve_target_serial(target, cfg)
+        report = run_adb_doctor(target=resolved_target, auto_fix=True)
+        if not report.ok or not report.selected_serial:
+            err_console.print(f"[red]Smoke test ADB Doctor failed ({report.code}):[/red] {report.message}")
+            raise typer.Exit(code=1)
+        console.print(f"[cyan]Running live read-only smoke test on {report.selected_serial}...[/cyan]")
+        smoke_res = run_live_smoke_test(scaffold_res.bridge_dir, serial=report.selected_serial)
+        for item in smoke_res.results:
+            badge = "[green]PASS[/green]" if item.ok else "[red]FAIL[/red]"
+            console.print(f"  {badge} {item.tool_name}: [dim]{item.summary}[/dim]")
+        if not smoke_res.ok:
+            raise typer.Exit(code=1)
+
+    console.print(
+        f"\n[bold cyan]Bridge registered in {target_lib / 'index.yaml'}![/bold cyan]\n"
+        f"Run over MCP stdio with: [green]uv run rocky serve {scaffold_res.mcp_name}[/green]"
+    )
+
+
+@app.command("list")
+def cmd_list(
+    library_dir: Path | None = typer.Option(None, "--library-dir", help="Optional Rocky library/ directory"),
+) -> None:
+    """List all registered MCP bridges in the Rocky Bridge library catalog."""
+    entries = list_library_bridges(library_dir=library_dir)
+    if not entries:
+        console.print("[yellow]No MCP bridges registered yet. Run `uv run rocky build <mcp_spec.md>` first.[/yellow]")
+        return
+    table = Table(title="Rocky Bridge — Registered MCP Server Library")
+    table.add_column("MCP Server", style="cyan bold", no_wrap=True)
+    table.add_column("APK Package", style="white")
+    table.add_column("Tier 1 Tools", justify="right")
+    table.add_column("Tier 2 Planned", justify="right")
+    table.add_column("Forbidden", justify="right")
+    table.add_column("Status", style="green")
+    for e in entries:
+        table.add_row(
+            e.mcp_name,
+            e.apk_package,
+            str(e.tier1_tool_count),
+            str(e.tier2_tool_count),
+            str(e.forbidden_count),
+            e.status,
+        )
+    console.print(table)
+
+
+@app.command("serve")
+def cmd_serve(
+    bridge_name: str = typer.Argument(..., help="Registered MCP server name or APK package name"),
+    target: str | None = typer.Option(None, "--target", help="Optional ADB serial override"),
+    library_dir: Path | None = typer.Option(None, "--library-dir", help="Optional Rocky library/ directory"),
+) -> None:
+    """Serve a generated Rocky Bridge MCP server over stdio (stdout strictly JSON-RPC only)."""
+    bridge_dir = resolve_bridge_dir(bridge_name, library_dir=library_dir)
+    if bridge_dir is None:
+        err_console.print(f"[red]No registered Rocky bridge found for {bridge_name!r}.[/red]")
+        raise typer.Exit(code=1)
+    mod = load_bridge_module(bridge_dir)
+    app_inst = mod.create_bridge_app(serial=target)
+    app_inst.run_stdio()
+
+
+@app.command("repair")
+def cmd_repair(
+    bridge_name: str = typer.Argument(..., help="Registered MCP server name, APK package, or bridge directory path"),
+    library_dir: Path | None = typer.Option(None, "--library-dir", help="Optional Rocky library/ directory"),
+    max_iterations: int = typer.Option(3, "--max-iterations", help="Maximum bounded repair iterations"),
+    no_agent: bool = typer.Option(False, "--no-agent", help="Validate & test only without Antigravity repair"),
+    model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
+) -> None:
+    """Run Static AST + Flat-Schema validation, golden pytest, and bounded 3-iteration self-repair."""
+    p = Path(bridge_name)
+    bridge_dir = p if (p.is_dir() and (p / "bridge.py").is_file()) else resolve_bridge_dir(bridge_name, library_dir=library_dir)
+    if bridge_dir is None:
+        err_console.print(f"[red]Bridge not found for {bridge_name!r}.[/red]")
+        raise typer.Exit(code=1)
+    res = run_bounded_repair(
+        bridge_dir,
+        max_iterations=max_iterations,
+        allow_agy_repair=not no_agent,
+        model=model,
+        on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
+    if res.ok:
+        console.print(
+            f"[bold green]Bridge `{bridge_dir.name}` verified clean![/bold green] "
+            f"(iterations={res.iterations_used}, tools={len(res.validation.registered_tools)})"
+        )
+    else:
+        err_console.print(f"[red]Repair failed after {res.iterations_used} iteration(s).[/red]")
+        for issue in res.validation.errors:
+            err_console.print(f"  - [{issue.code}] {issue.file}:{issue.line or '?'}: {issue.message}")
+        if not res.pytest_ok:
+            err_console.print(res.pytest_output[-1500:])
+        raise typer.Exit(code=1)
 
 
 @app.command("devices")
