@@ -218,7 +218,7 @@ class RockyTabletDriver:
                 note=f"Launched {url or package_name}",
             ),
         )
-        return {"ok": True, "package": pkg or package_name, "activity": activity or ""}
+        return {"ok": True, "package": pkg or package_name, "activity": activity or "", "screen": self.inspect(max_elements=35)}
 
     def tap(
         self,
@@ -247,7 +247,7 @@ class RockyTabletDriver:
                     note=f"Tapped coordinates ({xy[0]},{xy[1]})",
                 ),
             )
-            return {"ok": True, "tapped": f"xy({xy[0]},{xy[1]})"}
+            return {"ok": True, "tapped": f"xy({xy[0]},{xy[1]})", "screen": self.inspect(max_elements=35)}
 
         node = self._resolve_node(
             nodes,
@@ -287,6 +287,7 @@ class RockyTabletDriver:
                 "text": node.text[:60],
                 "center": list(node.center),
             },
+            "screen": self.inspect(max_elements=35),
         }
 
     def _resolve_slot_value(
@@ -404,6 +405,160 @@ class RockyTabletDriver:
             "ok": True,
             "filled_slot": slot,
             "target": {"id": node.short_id, "desc": node.content_desc},
+            "screen": self.inspect(max_elements=35),
+        }
+
+    def fill_form(
+        self,
+        *,
+        slug: str,
+        package_name: str | None = None,
+        identity_name: str | None = None,
+        user_slot: FieldSlot | None = None,
+        user_id: str | None = None,
+        user_desc: str | None = None,
+        user_text: str | None = None,
+        fill_password: bool = False,
+        password_id: str | None = None,
+        password_desc: str | None = None,
+        submit_id: str | None = None,
+        submit_desc: str | None = None,
+        submit_text: str | None = None,
+        wait_after: float = 2.5,
+    ) -> dict[str, Any]:
+        """Fill username/email + password + tap submit in ONE fast ADB round-trip and return updated screen."""
+        self.dev.wake_screen()
+        self.dev.dismiss_autofill_dialog()
+        pkg = self._current_pkg()
+        nodes = self.dev.dump_nodes()
+        fp = screen_fingerprint(nodes, pkg)
+        actions_done: list[str] = []
+
+        # 1. Optional username / email / phone field
+        if user_slot:
+            val, err = self._resolve_slot_value(
+                slot=user_slot,
+                slug=slug,
+                identity_name=identity_name,
+                package_name=package_name,
+            )
+            if err or val is None:
+                return {"ok": False, "error": err}
+            u_node = self._resolve_node(
+                nodes,
+                package_name=pkg,
+                resource_id=user_id,
+                content_desc=user_desc,
+                text=user_text,
+                class_name="EditText" if not (user_id or user_desc or user_text) else None,
+                clickable_only=False,
+            )
+            if u_node is None:
+                # Fallback: pick first non-password EditText on screen
+                edits = [n for n in app_nodes(nodes, pkg) if "edittext" in n.class_name.lower() and not n.password]
+                u_node = edits[0] if edits else None
+            if u_node is None:
+                return {"ok": False, "error": f"User input field not found on {pkg} (id={user_id!r}, desc={user_desc!r})."}
+            u_chain = node_to_selector_chain(u_node, clickable_only=False)
+            self.dev.set_field_text(u_node, val)
+            append_driver_trace(
+                self.trace_log,
+                DriverTraceEvent(
+                    action="fill_slot",
+                    package_name=pkg,
+                    when_screen_has=fp,
+                    selector_chain=u_chain,
+                    slot=user_slot,
+                    is_password=False,
+                    note=f"Filled slot '{user_slot}'",
+                ),
+            )
+            actions_done.append(f"filled:{user_slot}")
+            self.dev.dismiss_autofill_dialog()
+
+        # 2. Optional password field
+        if fill_password or password_id or password_desc:
+            pw_val, err = self._resolve_slot_value(
+                slot="secret.password",
+                slug=slug,
+                identity_name=identity_name,
+                package_name=package_name,
+            )
+            if err or pw_val is None:
+                return {"ok": False, "error": err}
+            nodes = self.dev.dump_nodes()
+            p_node = self._resolve_node(
+                nodes,
+                package_name=pkg,
+                resource_id=password_id,
+                content_desc=password_desc,
+                clickable_only=False,
+            )
+            if p_node is None:
+                # Fallback: pick password-flagged EditText or 2nd EditText on screen
+                anodes = app_nodes(nodes, pkg) or nodes
+                pw_edits = [n for n in anodes if "edittext" in n.class_name.lower() and n.password]
+                if not pw_edits:
+                    all_edits = [n for n in anodes if "edittext" in n.class_name.lower()]
+                    pw_edits = all_edits[1:2] if len(all_edits) >= 2 else all_edits
+                p_node = pw_edits[0] if pw_edits else None
+            if p_node is None:
+                return {"ok": False, "error": f"Password field not found on {pkg} (id={password_id!r}, desc={password_desc!r})."}
+            p_chain = node_to_selector_chain(p_node, clickable_only=False)
+            self.dev.set_field_text(p_node, pw_val)
+            append_driver_trace(
+                self.trace_log,
+                DriverTraceEvent(
+                    action="fill_slot",
+                    package_name=pkg,
+                    when_screen_has=fp,
+                    selector_chain=p_chain,
+                    slot="secret.password",
+                    is_password=True,
+                    note="Filled slot 'secret.password'",
+                ),
+            )
+            actions_done.append("filled:secret.password")
+
+        self.dev.hide_keyboard()
+        time.sleep(0.35)
+
+        # 3. Optional submit button tap
+        if submit_id or submit_desc or submit_text:
+            nodes = self.dev.dump_nodes()
+            s_node = self._resolve_node(
+                nodes,
+                package_name=pkg,
+                resource_id=submit_id,
+                content_desc=submit_desc,
+                text=submit_text,
+                clickable_only=True,
+            )
+            if s_node is None:
+                return {
+                    "ok": False,
+                    "actions_done": actions_done,
+                    "error": f"Submit button not found on {pkg} (id={submit_id!r}, desc={submit_desc!r}, text={submit_text!r}).",
+                    "screen": self.inspect(max_elements=35),
+                }
+            s_chain = node_to_selector_chain(s_node, clickable_only=True)
+            self.dev.tap_node(s_node, pause=wait_after)
+            append_driver_trace(
+                self.trace_log,
+                DriverTraceEvent(
+                    action="tap",
+                    package_name=pkg,
+                    when_screen_has=fp,
+                    selector_chain=s_chain,
+                    note=f"Tapped '{s_node.label or s_node.short_id}'",
+                ),
+            )
+            actions_done.append(f"tapped:{s_node.short_id or s_node.label}")
+
+        return {
+            "ok": True,
+            "actions_done": actions_done,
+            "screen": self.inspect(max_elements=35),
         }
 
     def fetch_otp(
@@ -610,9 +765,9 @@ class RockyTabletDriver:
     def back(self, pause: float = 0.8) -> dict[str, Any]:
         self.dev.press_back(pause=pause)
         append_driver_trace(self.trace_log, DriverTraceEvent(action="back", note="Pressed back"))
-        return {"ok": True}
+        return {"ok": True, "screen": self.inspect(max_elements=35)}
 
     def wait(self, seconds: float = 2.0) -> dict[str, Any]:
         time.sleep(seconds)
         append_driver_trace(self.trace_log, DriverTraceEvent(action="wait", note=f"Waited {seconds}s"))
-        return {"ok": True, "waited_s": seconds}
+        return {"ok": True, "waited_s": seconds, "screen": self.inspect(max_elements=35)}

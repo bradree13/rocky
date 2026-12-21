@@ -133,6 +133,7 @@ def run_agy_prompt(
     prompt: str,
     *,
     model: str | None = None,
+    effort: str | None = "low",
     timeout_s: float = 240.0,
     on_progress: ProgressCallback | None = None,
     cwd: Path | None = None,
@@ -158,9 +159,12 @@ def run_agy_prompt(
         "-p",
         prompt,
         "--dangerously-skip-permissions",
+        "--disable-slash-commands",
         "--output-format",
         "stream-json",
     ]
+    if effort:
+        cmd.extend(["--effort", effort])
     if model and model != "inherit":
         cmd.extend(["--model", model])
 
@@ -298,28 +302,30 @@ PLAYBOOK FILE: {md_path}
 {playbook.raw_markdown.strip()}
 ```
 
-AVAILABLE DRIVER COMMANDS (use these exact flags so every verified step is recorded to the lockfile trace):
-1. Launch app (if not already in foreground):
+AVAILABLE DRIVER COMMANDS (EVERY action below already returns the updated post-action `screen` JSON — DO NOT waste turns calling `inspect` separately after an action!):
+1. Launch app (returns current screen automatically):
    `{driver_cmd} launch {common_flags} --pkg {shlex.quote(meta.package_name)}{' --url ' + shlex.quote(meta.entry_intent_url) if meta.entry_intent_url else ''}`
-2. Inspect current screen elements (always inspect before deciding your next click):
-   `{driver_cmd} inspect {common_flags}`
-3. Tap an element (prefer `--id`, then `--desc`, then `--text`):
+2. FAST COMPOUND FORM FILL (PREFER THIS for username/email + password + submit on the same screen — completes all 3 in ONE call!):
+   `{driver_cmd} fill-form {common_flags} --pkg {shlex.quote(meta.package_name)} --slug {shlex.quote(meta.slug)} {'--identity ' + shlex.quote(meta.identity_name) + ' ' if meta.identity_name else ''}--user-slot <identity.email|identity.username|identity.phone> [--user-id <id>] [--fill-password] [--password-id <id>] [--submit-id <id> | --submit-text "<text>"]`
+3. Tap a single element (prefer `--id`, then `--desc`, then `--text`; returns updated screen):
    `{driver_cmd} tap {common_flags} --id <resource_id>` (or `--desc "<desc>"` / `--text "<text>"`)
-4. Fill an identity or secret slot (NEVER read config files or type raw passwords yourself!):
+4. Fill a single slot (use when only one input is visible; returns updated screen):
    `{driver_cmd} fill-slot {common_flags} --pkg {shlex.quote(meta.package_name)} --slug {shlex.quote(meta.slug)} --slot <identity.email|identity.phone|identity.username|secret.password> {'--identity ' + shlex.quote(meta.identity_name) + ' ' if meta.identity_name else ''}--id <input_id>`
 5. Fetch & submit on-tablet OTP:
    {otp_guidance}
-6. Wait if a screen is still loading:
-   `{driver_cmd} wait {common_flags} --seconds 2`
-7. REQUIRED FINAL STEP — confirm logged-in shell before finishing:
+6. Press Back / Wait (both return updated screen):
+   `{driver_cmd} back {common_flags}` | `{driver_cmd} wait {common_flags} --seconds 2`
+7. Inspect screen (ONLY needed if you haven't received a `screen` snapshot yet):
+   `{driver_cmd} inspect {common_flags}`
+8. REQUIRED FINAL STEP — confirm logged-in shell before finishing:
    `{driver_cmd} verify-logged-in {common_flags} --pkg {shlex.quote(meta.package_name)} {shell_hint}`
 
-STRICT RULES:
-- Start by running `launch` (if needed) and `inspect`. If the Logged-In Check indicators are ALREADY visible, run `verify-logged-in` and finish immediately.
-- Follow the Playbook steps accurately, adapting sensibly to minor popups or toggles (like "Use Email" vs "Use Phone").
+STRICT SPEED & SAFETY RULES:
+- Minimize turns! Start with `launch` (which returns `screen`). Use `fill-form` whenever email/username + password + Submit appear together.
+- If the Logged-In Check indicators are ALREADY visible in `screen`, run `verify-logged-in` immediately.
 - NEVER attempt to bypass CAPTCHAs, biometric prompts, or OS security dialogs; if encountered, stop and report `BLOCKED_HITL: <reason>`.
-- NEVER print or inspect raw secrets/passwords.
-- Once `verify-logged-in` returns `"ok": true`, respond with a single concise line starting with `LOGIN_VERIFIED:`.
+- NEVER read `~/.config/rocky/` or print raw secrets/passwords.
+- Once `verify-logged-in` returns `"ok": true`, respond immediately with ONE line: `LOGIN_VERIFIED: <brief summary>`.
 """
 
 

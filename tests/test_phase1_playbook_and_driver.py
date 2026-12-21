@@ -430,3 +430,92 @@ def test_password_pattern_prompts_and_saves_both_username_and_password(tmp_path:
     assert reloaded.apps["com.example.portal"].username == "custom_portal_user@work.com"
     assert reloaded.apps["com.example.portal"].email == "custom_portal_user@work.com"
     assert reloaded.apps["com.example.portal"].password_ref == "vault:com.example.portal/brad"
+
+
+def test_driver_fill_form_completes_username_password_submit_in_one_call(tmp_path: Path) -> None:
+    from rocky_core.device import parse_hierarchy
+    from rocky_core.driver import RockyTabletDriver
+    from rocky_core.playbook import create_lockfile_from_trace
+    from rocky_core.profiles import AppBindingConfig, IdentityConfig, RockyUserConfig
+    from rocky_core.secrets import LocalEncryptedVault, SecretStore
+
+    cfg_path = tmp_path / "config.yaml"
+    vault = LocalEncryptedVault(vault_path=tmp_path / "secrets.enc", key_path=tmp_path / ".vault.key")
+    store = SecretStore(vault=vault)
+    store.store("vault:com.example.auth/brad", "MyPass!99")
+
+    cfg = RockyUserConfig(
+        identities={"brad": IdentityConfig(display_name="Brad", username="brad@example.com", email="brad@example.com")},
+        apps={
+            "com.example.auth": AppBindingConfig(
+                mcp_name="example-auth",
+                package_name="com.example.auth",
+                identity="brad",
+                password_ref="vault:com.example.auth/brad",
+            )
+        },
+    )
+    cfg.save(cfg_path)
+
+    login_form_xml = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.example.auth:id/email_in" class="android.widget.EditText" package="com.example.auth" content-desc="Email" clickable="true" password="false" bounds="[80,300][720,380]" />
+  <node index="1" text="" resource-id="com.example.auth:id/pass_in" class="android.widget.EditText" package="com.example.auth" content-desc="Password" clickable="true" password="true" bounds="[80,420][720,500]" />
+  <node index="2" text="Log in" resource-id="com.example.auth:id/btn_login" class="android.widget.Button" package="com.example.auth" content-desc="Log in" clickable="true" password="false" bounds="[80,560][720,640]" />
+</hierarchy>"""
+
+    form_nodes = parse_hierarchy(login_form_xml)
+    home_nodes = parse_hierarchy(FORM_HOME_XML.replace("co.formhealth", "com.example.auth"))
+
+    fake_dev = MagicMock()
+    fake_dev.current_app.return_value = ("com.example.auth", ".Login")
+    fake_dev.dump_nodes.side_effect = [form_nodes, form_nodes, form_nodes, home_nodes, home_nodes]
+
+    trace_path = tmp_path / "trace.jsonl"
+    with (
+        patch("rocky_core.driver.AndroidDevice", return_value=fake_dev),
+        patch("rocky_core.driver.SecretStore", return_value=store),
+    ):
+        drv = RockyTabletDriver(
+            serial="192.168.1.251:5555",
+            package_name="com.example.auth",
+            trace_log=trace_path,
+            config_path=cfg_path,
+        )
+        res = drv.fill_form(
+            slug="example-auth",
+            package_name="com.example.auth",
+            identity_name="brad",
+            user_slot="identity.email",
+            user_id="email_in",
+            fill_password=True,
+            password_id="pass_in",
+            submit_text="Log in",
+            wait_after=0.0,
+        )
+        assert res["ok"] is True
+        assert res["actions_done"] == ["filled:identity.email", "filled:secret.password", "tapped:btn_login"]
+        assert "screen" in res  # post-action screen auto-returned (no extra inspect turn!)
+        assert drv.verify_logged_in(package_name="com.example.auth", expected_ids=["tab-home"])["ok"] is True
+
+    md_path = tmp_path / "login.md"
+    md_path.write_text(
+        render_login_playbook(
+            LoginPlaybookMeta(
+                slug="example-auth",
+                mcp_name="example-auth",
+                app_label="Example Auth",
+                package_name="com.example.auth",
+                identity_name="brad",
+                authenticated_shell_ids=["tab-home"],
+            ),
+            logged_in_check="tab-home visible",
+            steps=["Fill email and password and tap Log in."],
+        ),
+        encoding="utf-8",
+    )
+    lock = create_lockfile_from_trace(md_path, trace_path, verified_by="antigravity")
+    assert len(lock.recipe.steps) == 1
+    assert lock.recipe.steps[0].action == "fill_and_submit"
+    assert [f.slot for f in lock.recipe.steps[0].fields] == ["identity.email", "secret.password"]
+    assert lock.recipe.steps[0].submit_selector_chain[0].resource_id == "btn_login"

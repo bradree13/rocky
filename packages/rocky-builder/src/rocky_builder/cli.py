@@ -472,6 +472,50 @@ def cmd_driver_fill_slot(
     )
 
 
+
+
+@driver_app.command("fill-form")
+def cmd_driver_fill_form(
+    target: str = typer.Option(..., "--target", help="Target ADB serial"),
+    slug: str = typer.Option(..., "--slug", help="App bridge slug / MCP server name"),
+    pkg: str | None = typer.Option(None, "--pkg", help="Android APK package name (config lookup key)"),
+    identity: str | None = typer.Option(None, "--identity", help="Named identity from config.yaml"),
+    user_slot: str | None = typer.Option(None, "--user-slot", help="identity.email|identity.username|identity.phone"),
+    user_id: str | None = typer.Option(None, "--user-id", help="Username/email input resource-id"),
+    user_desc: str | None = typer.Option(None, "--user-desc", help="Username/email input content-desc"),
+    user_text: str | None = typer.Option(None, "--user-text", help="Username/email input text/hint"),
+    fill_password: bool = typer.Option(False, "--fill-password", help="Fill secret.password from encrypted vault"),
+    password_id: str | None = typer.Option(None, "--password-id", help="Password input resource-id"),
+    password_desc: str | None = typer.Option(None, "--password-desc", help="Password input content-desc"),
+    submit_id: str | None = typer.Option(None, "--submit-id", help="Submit button resource-id"),
+    submit_desc: str | None = typer.Option(None, "--submit-desc", help="Submit button content-desc"),
+    submit_text: str | None = typer.Option(None, "--submit-text", help="Submit button text"),
+    wait_after: float = typer.Option(2.5, "--wait-after", help="Seconds to wait after tapping submit"),
+    trace_log: Path | None = typer.Option(None, "--trace-log", help="JSONL trace log path"),
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
+) -> None:
+    """Fill username/email + password + tap submit in ONE fast call and return updated screen."""
+    drv = RockyTabletDriver(serial=target, package_name=pkg or "", trace_log=trace_log, config_path=config_path)
+    _emit_driver_json(
+        drv.fill_form(
+            slug=slug,
+            package_name=pkg,
+            identity_name=identity,
+            user_slot=user_slot,  # type: ignore[arg-type]
+            user_id=user_id,
+            user_desc=user_desc,
+            user_text=user_text,
+            fill_password=fill_password,
+            password_id=password_id,
+            password_desc=password_desc,
+            submit_id=submit_id,
+            submit_desc=submit_desc,
+            submit_text=submit_text,
+            wait_after=wait_after,
+        )
+    )
+
+
 @driver_app.command("fetch-otp")
 def cmd_driver_fetch_otp(
     target: str = typer.Option(..., "--target", help="Target ADB serial"),
