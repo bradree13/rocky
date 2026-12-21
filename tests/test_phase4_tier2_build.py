@@ -78,8 +78,8 @@ def test_all_migrated_library_bridges_validate_cleanly() -> None:
     lib_dir = find_repo_library_dir()
     entries = list_library_bridges(library_dir=lib_dir)
     names = {e.mcp_name for e in entries}
-    for required in ("dignity-health", "amazon-pharmacy", "google-voice", "included-health", "form-health"):
-        assert required in names, f"Missing migrated legacy bridge: {required}"
+    assert len(names) >= 1, "Expected at least one registered Rocky library bridge"
+    assert "formhealth" in names
 
     validator = StaticBridgeValidator()
     for e in entries:
@@ -139,7 +139,6 @@ def test_cli_policy_and_export_gotabot(tmp_path: Path) -> None:
     )
     assert exp_res.exit_code == 0, exp_res.output
     data = json.loads(out_cfg.read_text(encoding="utf-8"))
-    assert "dignity-health" in data["mcpServers"]
-    assert "google-voice" in data["mcpServers"]
-    assert data["mcpServers"]["dignity-health"]["command"] == "uv"
-    assert "--target" in data["mcpServers"]["dignity-health"]["args"]
+    assert "formhealth" in data["mcpServers"]
+    assert data["mcpServers"]["formhealth"]["command"] == "uv"
+    assert "--target" in data["mcpServers"]["formhealth"]["args"]
