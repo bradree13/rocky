@@ -50,7 +50,7 @@ def _summarize_graph_for_agy(graph: AppGraph) -> dict:
     }
 
 
-def _build_catalog_prompt(graph: AppGraph) -> str:
+def _build_catalog_prompt(graph: AppGraph, *, missing_hints: list[str] | None = None) -> str:
     summary = _summarize_graph_for_agy(graph)
     return f"""You are Rocky Bridge's MCP Capability Architect.
 Analyze the PHI-redacted Android AppGraph below and propose a clean, workflow-oriented catalog of MCP features the user can approve or skip.
@@ -61,7 +61,8 @@ STRICT TAXONOMY RULES:
    - `tier1_stage`  (runtime_tier=`tier1_safe`): Safe, reversible staging actions that do NOT spend money or send external communications (e.g. `add_to_cart`, `save_draft`, `save_for_later`). Set `requires_show_me_once: true`.
    - `tier2_commit` (runtime_tier=`tier2_gated`): External or irreversible commitments (e.g. `complete_order`, `send_message`, `book_appointment`, `request_refill`, `cancel_order`). Set `requires_show_me_once: true`.
 2. Ground EVERY feature strictly in real `screen_ids`, `nav_path`, and `anchor_ids` present in the AppGraph. Do NOT invent screens or buttons that weren't observed.
-3. Design workflow-oriented tools (5-12 cohesive features max, no 1:1 low-level click wrappers).
+3. Design workflow-oriented tools (5-16 cohesive features max, no 1:1 low-level click wrappers).
+   {f'USER-REPORTED MISSING FEATURES TO INCLUDE IF OBSERVED IN GRAPH: {missing_hints}' if missing_hints else ''}
 4. Return ONLY valid JSON matching this schema (no markdown fences, no commentary, do NOT run shell commands):
 {{
   "features": [
@@ -284,6 +285,8 @@ def build_feature_catalog(
     out_dir: Path,
     use_agy: bool = True,
     model: str | None = None,
+    missing_hints: list[str] | None = None,
+    existing_catalog: FeatureCatalog | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> tuple[FeatureCatalog, Path]:
     """Synthesize `catalog.json` + `catalog.md` from a PHI-redacted `AppGraph`."""
@@ -294,7 +297,7 @@ def build_feature_catalog(
         if on_progress:
             on_progress("Cataloging discovered Tier 1 & Tier 2 features with Antigravity (`agy`)...")
         res = run_agy_prompt(
-            _build_catalog_prompt(graph),
+            _build_catalog_prompt(graph, missing_hints=missing_hints),
             model=model,
             effort="low",
             timeout_s=120.0,
@@ -309,6 +312,15 @@ def build_feature_catalog(
     if features is None:
         features = _deterministic_catalog(graph)
         synthesized_by = "deterministic"
+
+    if existing_catalog is not None:
+        merged: list[FeatureCandidate] = list(existing_catalog.features)
+        known_ids = {f.feature_id for f in merged}
+        for cand in features:
+            if cand.feature_id not in known_ids:
+                known_ids.add(cand.feature_id)
+                merged.append(cand)
+        features = merged
 
     catalog = FeatureCatalog(
         package_name=graph.package_name,

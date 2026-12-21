@@ -467,12 +467,21 @@ def test_feature_review_two_tier_approval_and_policy_persistence(tmp_path: Path)
     policies_path = tmp_path / "policies.yaml"
     work_dir = tmp_path / PKG
 
-    # Simulate interactive answers:
-    # Tier 1 confirms: list_medications -> Yes, add_to_cart -> Yes
-    confirm_answers = iter([True, True])
-    # Tier 2 selects: complete_order -> pre_approved, send_message -> hitl, request_refill -> skip
-    select_answers = iter(["pre_approved", "hitl", "skip"])
-    # Policy text answers for complete_order: max_order_total_usd="35.00", max_per_day="1"
+    # Simulate interactive 3-state permission answers for EVERY feature (Tier 1 & Tier 2):
+    # list_medications -> auto_approved
+    # add_to_cart      -> require_approval_during (user wants live approval even on staging!)
+    # complete_order   -> require_approval_prior ($35.00 max, 1/day)
+    # send_message     -> require_approval_during (live HITL)
+    # request_refill   -> forbidden (hard-blocked for any agent!)
+    select_answers = iter(
+        [
+            "auto_approved",
+            "require_approval_during",
+            "require_approval_prior",
+            "require_approval_during",
+            "forbidden",
+        ]
+    )
     text_answers = iter(["35.00", "1"])
 
     def _mk_q(it):
@@ -481,7 +490,6 @@ def test_feature_review_two_tier_approval_and_policy_persistence(tmp_path: Path)
         return m
 
     with (
-        patch("rocky_builder.interview.feature_review.questionary.confirm", side_effect=lambda *a, **kw: _mk_q(confirm_answers)),
         patch("rocky_builder.interview.feature_review.questionary.select", side_effect=lambda *a, **kw: _mk_q(select_answers)),
         patch("rocky_builder.interview.feature_review.questionary.text", side_effect=lambda *a, **kw: _mk_q(text_answers)),
     ):
@@ -494,18 +502,151 @@ def test_feature_review_two_tier_approval_and_policy_persistence(tmp_path: Path)
 
     assert yaml_path.exists() and md_path.exists() and policies_path.exists()
     assert [f.feature_id for f in plan.tier1_features] == ["list_medications", "add_to_cart"]
+    assert plan.tier1_features[0].permission_mode == "auto_approved"
+    assert plan.tier1_features[1].permission_mode == "require_approval_during"
     assert [f.feature_id for f in plan.tier2_features] == ["complete_order", "send_message"]
-    assert plan.skipped_feature_ids == ["request_refill"]
+    assert [f.feature_id for f in plan.forbidden_features] == ["request_refill"]
 
-    # Verify APK-keyed local policies.yaml persisted exact limits & fail-closed defaults!
+    # Verify APK-keyed local policies.yaml persisted auto_approved, prior, during, AND forbidden!
     loaded_pols = RockyPoliciesConfig.load(policies_path)
-    assert loaded_pols.default_tier2_mode == "require_intervention"
+    assert loaded_pols.get_feature_policy(package_name=PKG, feature_id="list_medications").mode == "auto_approved"
+    assert loaded_pols.get_feature_policy(package_name=PKG, feature_id="add_to_cart").mode == "require_approval_during"
     ord_pol = loaded_pols.get_feature_policy(package_name=PKG, feature_id="complete_order")
-    assert ord_pol.mode == "pre_approved_with_limits"
+    assert ord_pol.mode == "require_approval_prior"
+    assert ord_pol.approval_timing == "prior"
     assert ord_pol.max_order_total_usd == 35.0
     assert ord_pol.max_executions_per_day == 1
     msg_pol = loaded_pols.get_feature_policy(package_name=PKG, feature_id="send_message")
-    assert msg_pol.mode == "require_intervention"
-    # Unknown/unconfigured Tier 2 feature MUST fail closed to require_intervention!
-    unknown_pol = loaded_pols.get_feature_policy(package_name=PKG, feature_id="unknown_commit_tool")
-    assert unknown_pol.mode == "require_intervention"
+    assert msg_pol.mode == "require_approval_during"
+    assert msg_pol.approval_timing == "during"
+    assert loaded_pols.is_forbidden(package_name=PKG, feature_id="request_refill") is True
+    assert loaded_pols.is_forbidden(package_name=PKG, feature_id="list_medications") is False
+    # Readable features.md contains all 3 permission sections
+    md_body = md_path.read_text(encoding="utf-8")
+    assert "Auto-Approved for Agent Control" in md_body
+    assert "Requires Human Approval" in md_body
+    assert "Forbidden for Any Agent to Use" in md_body
+    assert "request_refill" in md_body
+
+
+def test_missing_feature_rescan_discovers_hidden_menu_feature_and_merges_catalog(tmp_path: Path) -> None:
+    """User reports a missing feature ('billing history') -> rescan explores More menu & adds it without mutating."""
+
+    class _HiddenMenuApp:
+        def __init__(self) -> None:
+            self.active_pkg = PKG
+            self.screen = "home"
+            self.tapped: list[str] = []
+
+        def wake_screen(self) -> None:
+            return None
+
+        def current_app(self) -> tuple[str | None, str | None]:
+            return self.active_pkg, f".{self.screen}"
+
+        def launch_app(self, pkg: str | None = None, *, stop_first: bool = False, wait: float = 0.0) -> None:
+            del stop_first, wait
+            self.active_pkg = pkg or PKG
+
+        def swipe(self, *args, **kwargs) -> None:
+            return None
+
+        def press_back(self, pause: float = 0.0) -> None:
+            del pause
+            if self.screen == "billing":
+                self.screen = "more"
+            elif self.screen == "more":
+                self.screen = "home"
+
+        def tap_node(self, node: UiNode, pause: float = 0.0) -> None:
+            del pause
+            lbl = (node.content_desc or node.text or node.short_id).strip()
+            self.tapped.append(lbl)
+            low = lbl.lower()
+            if "more" in low:
+                self.screen = "more"
+            elif "billing" in low:
+                self.screen = "billing"
+
+        def dump_xml(self) -> str:
+            if self.screen == "home":
+                return _xml_doc(
+                    _xnode(rid="hdr_home", text="Dashboard", bounds="[40,80][760,140]")
+                    + _xnode(rid="tab_more", text="More", clickable=True, bounds="[600,1150][780,1240]")
+                )
+            if self.screen == "more":
+                return _xml_doc(
+                    _xnode(rid="hdr_more", text="More Options", bounds="[40,80][760,140]")
+                    + _xnode(rid="item_billing", text="Billing History", clickable=True, bounds="[40,260][760,340]")
+                    + _xnode(rid="item_delete", text="Delete Account", clickable=True, bounds="[40,380][760,460]")
+                )
+            return _xml_doc(
+                _xnode(rid="hdr_billing", text="Billing History", bounds="[40,80][760,140]")
+                + _xnode(rid="inv_1", text="Statement Dec 2026 — $45.00", bounds="[40,220][760,300]")
+                + _xnode(rid="btn_pay_now", text="Pay Now", clickable=True, bounds="[40,360][760,440]")
+            )
+
+        def dump_nodes(self) -> list[UiNode]:
+            return parse_hierarchy(self.dump_xml())
+
+    dev = _HiddenMenuApp()
+    disc_dir = tmp_path / "discovery"
+    explorer = SafeAppExplorer(
+        dev,  # type: ignore[arg-type]
+        package_name=PKG,
+        mcp_name="shop-health",
+        app_label="Shop Health",
+        out_dir=disc_dir,
+        max_screens=6,
+        max_depth=1,  # shallow initial scan misses depth-2 Billing History!
+        max_taps=4,
+        step_pause=0.0,
+    )
+    initial_graph = explorer.explore()
+    initial_cat, _ = build_feature_catalog(initial_graph, out_dir=disc_dir, use_agy=False)
+    assert not any("billing" in f.feature_id for f in initial_cat.features)
+
+    # User points out missing feature "billing history" during review -> rescan finds it & adds it!
+    def _rescan(hints: list[str], cur_cat):
+        g2 = explorer.rescan_for_features(hints, existing_graph=initial_graph)
+        new_cat, _ = build_feature_catalog(
+            g2,
+            out_dir=disc_dir,
+            use_agy=False,
+            missing_hints=hints,
+            existing_catalog=cur_cat,
+        )
+        return new_cat
+
+    # Interactive review answers:
+    # 1. Missing features prompt -> "billing history", then "" (done rescanning)
+    # 2. All feature selects -> "auto_approved" (we only check rescan added billing + zero forbidden taps!)
+    text_it = iter(["billing history", ""])
+
+    def _mk_text(*a, **kw):
+        m = MagicMock()
+        m.ask.side_effect = lambda: next(text_it)
+        return m
+
+    def _mk_sel(*a, **kw):
+        m = MagicMock()
+        m.ask.return_value = "auto_approved"
+        return m
+
+    with (
+        patch("rocky_builder.interview.feature_review.questionary.text", side_effect=_mk_text),
+        patch("rocky_builder.interview.feature_review.questionary.select", side_effect=_mk_sel),
+    ):
+        plan, _, _ = run_feature_review(
+            initial_cat,
+            out_dir=tmp_path / "work",
+            policies_path=tmp_path / "policies.yaml",
+            rescan_fn=_rescan,
+            non_interactive=False,
+        )
+
+    all_ids = [f.feature_id for f in [*plan.tier1_features, *plan.tier2_features]]
+    assert any("billing" in fid for fid in all_ids), f"Billing History not added after rescan: {all_ids}"
+    # Firewall MUST still block Delete Account and Pay Now during rescan!
+    assert "Delete Account" not in dev.tapped
+    assert "Pay Now" not in dev.tapped

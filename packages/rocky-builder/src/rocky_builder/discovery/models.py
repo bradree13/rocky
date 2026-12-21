@@ -9,7 +9,7 @@ from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
-from rocky_core.policies import Tier2FeaturePolicy, Tier2PolicyMode
+from rocky_core.policies import FeaturePolicyMode, Tier2FeaturePolicy, Tier2PolicyMode
 
 CapabilityBucket = Literal["tier1_read", "tier1_stage", "tier2_commit"]
 RuntimeTier = Literal["tier1_safe", "tier2_gated"]
@@ -86,6 +86,7 @@ class AppGraph(BaseModel):
     blocked_staging_count: int = 0
     blocked_commit_count: int = 0
     external_escapes_recovered: int = 0
+    rescan_hints: list[str] = Field(default_factory=list)
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,6 +152,8 @@ class ApprovedFeature(BaseModel):
     nav_path: list[str] = Field(default_factory=list)
     anchor_ids: list[str] = Field(default_factory=list)
     boundary_label: str | None = None
+    permission_mode: FeaturePolicyMode = 'auto_approved'
+    approval_timing: Literal['none', 'prior', 'during'] = 'none'
     tier2_mode: Tier2PolicyMode | None = None
     tier2_policy: Tier2FeaturePolicy | None = None
     workflow_playbook: str | None = None
@@ -166,6 +169,7 @@ class FeaturePlan(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     tier1_features: list[ApprovedFeature] = Field(default_factory=list)
     tier2_features: list[ApprovedFeature] = Field(default_factory=list)
+    forbidden_features: list[ApprovedFeature] = Field(default_factory=list)
     skipped_feature_ids: list[str] = Field(default_factory=list)
 
     def save(self, path: Path) -> Path:

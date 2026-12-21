@@ -216,6 +216,9 @@ flowchart LR
 
 ### 4.2 Discovery Crawler & Capability Classifier
 
+> **Missing-Feature Guided Rescan & 3-State Agent Permissions (Stage 2 & Stage 3):** After initial safe discovery, Rocky asks if any expected features are missing and runs a targeted safe rescan (`rescan_for_features` — prioritizing keyword matches, More/Menu drawers, and below-the-fold scrolling under the Discovery Firewall) to add them to the catalog. During review, the user assigns **every** discovered feature one of 3 explicit agent permission states persisted to `~/.config/rocky/policies.yaml` and `feature_plan.yaml`: **(1) Auto-approved for agent control**, **(2) Requires human approval** (*prior* with limits or *during* live operation), or **(3) Forbidden for any agent to use** (never generated & hard-denied server-side).
+
+
 1. **Read-Only Discovery Firewall:** Identical zero-false-allow deterministic denylist + form-context gate, upgraded to distinguish **Staging Boundaries** (`add to cart`, `add to bag`, `save draft`, `save for later`, `add to list`) from **Commitment Boundaries** (`checkout`, `place order`, `buy now`, `pay`, `send`, `reply`, `book`, `schedule`, `cancel`, `request refill`, `delete`, `sign out`)—blocking BOTH during autonomous discovery so exploration changes zero app state!
 2. **Local PHI Redactor:** Scrubs all personal/medical text into format-preserving placeholders locally before passing screen summaries to the Cloud LLM Capability Classifier (compatible with the dedicated mini PC with zero local AI!).
 3. **Feature-by-Feature Approval Loop:**

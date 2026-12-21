@@ -30,7 +30,7 @@ from rocky_core.viewport import app_nodes, filter_non_system_nodes
 from rocky_core.playbook import parse_login_playbook
 from rocky_core.policies import DEFAULT_POLICIES_PATH
 
-from .discovery import FeatureCatalog, SafeAppExplorer, build_feature_catalog
+from .discovery import AppGraph, FeatureCatalog, SafeAppExplorer, build_feature_catalog
 from .interview import run_feature_review
 from .recorder import (
     PassiveWalkthroughRecorder,
@@ -643,6 +643,7 @@ def cmd_explore(
     max_depth: int = typer.Option(2, "--max-depth", help="Maximum read-only navigation depth"),
     max_taps: int = typer.Option(22, "--max-taps", help="Maximum safe read-only taps"),
     ensure_login: bool = typer.Option(False, "--ensure-login", help="Replay login.md before exploring"),
+    rescan: str | None = typer.Option(None, "--rescan", help="Comma-separated missing feature hints for a targeted safe rescan"),
     no_agent: bool = typer.Option(False, "--no-agent", help="Catalog features offline without Antigravity"),
     model: str | None = typer.Option(None, "--model", help="Optional Antigravity model override"),
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to rocky config.yaml"),
@@ -705,13 +706,26 @@ def cmd_explore(
         max_taps=max_taps,
         on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
     )
-    graph = explorer.explore()
+    graph_path = disc_dir / "app_graph.json"
+    cat_path = disc_dir / "catalog.json"
+    missing_hints = [h.strip() for h in (rescan or "").split(",") if h.strip()]
+    existing_cat = FeatureCatalog.load(cat_path) if (missing_hints and cat_path.is_file()) else None
+
+    if missing_hints and graph_path.is_file():
+        existing_graph = AppGraph.load(graph_path)
+        graph = explorer.rescan_for_features(missing_hints, existing_graph=existing_graph)
+    else:
+        graph = explorer.explore()
+        if missing_hints:
+            graph = explorer.rescan_for_features(missing_hints, existing_graph=graph)
 
     catalog, cat_md = build_feature_catalog(
         graph,
         out_dir=disc_dir,
         use_agy=not no_agent,
         model=model,
+        missing_hints=missing_hints or None,
+        existing_catalog=existing_cat,
         on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
     )
 
@@ -750,7 +764,7 @@ def cmd_review(
 
     catalog = FeatureCatalog.load(cat_path)
     dev: AndroidDevice | None = None
-    if record_flows and not non_interactive:
+    if not non_interactive:
         resolved_target = _resolve_target_serial(target, cfg)
         report = run_adb_doctor(target=resolved_target, auto_fix=True)
         if report.ok and report.selected_serial:
@@ -762,24 +776,54 @@ def cmd_review(
         for n in (ident.display_name, ident.full_name)
         if n
     ]
+    redactor = LocalPhiRedactor(known_names=known_names)
+    disc_dir = work_dir / "discovery"
+
+    def _live_rescan(hints: list[str], cur_catalog: FeatureCatalog) -> FeatureCatalog:
+        if dev is None:
+            console.print("[yellow]No tablet connected for live rescan — pass `--target` to enable rescanning.[/yellow]")
+            return cur_catalog
+        graph_file = disc_dir / "app_graph.json"
+        existing_graph = AppGraph.load(graph_file) if graph_file.is_file() else None
+        explorer = SafeAppExplorer(
+            dev,
+            package_name=cur_catalog.package_name,
+            mcp_name=cur_catalog.mcp_name,
+            app_label=cur_catalog.app_label,
+            out_dir=disc_dir,
+            redactor=redactor,
+            on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+        )
+        updated_graph = explorer.rescan_for_features(hints, existing_graph=existing_graph)
+        new_cat, _ = build_feature_catalog(
+            updated_graph,
+            out_dir=disc_dir,
+            use_agy=True,
+            missing_hints=hints,
+            existing_catalog=cur_catalog,
+            on_progress=lambda m: console.print(f"[dim]{m}[/dim]"),
+        )
+        return new_cat
+
     plan, yaml_path, md_path = run_feature_review(
         catalog,
         out_dir=work_dir,
         policies_path=policies_path,
         device=dev,
-        redactor=LocalPhiRedactor(known_names=known_names),
+        redactor=redactor,
+        rescan_fn=_live_rescan if dev is not None else None,
         record_flows=record_flows,
         non_interactive=non_interactive,
         console=console,
     )
     console.print(
-        f"\n[bold green]Saved Approved Feature Plan![/bold green] "
-        f"Tier 1 Safe={len(plan.tier1_features)}, Tier 2 Gated={len(plan.tier2_features)}, Skipped={len(plan.skipped_feature_ids)}"
+        f"\n[bold green]Saved Approved Feature & Permission Plan![/bold green] "
+        f"Tier 1={len(plan.tier1_features)}, Tier 2={len(plan.tier2_features)}, "
+        f"Forbidden={len(plan.forbidden_features)}, Skipped={len(plan.skipped_feature_ids)}"
     )
     console.print(f"[dim]Plan YAML: {yaml_path}[/dim]")
     console.print(f"[dim]Readable Summary: {md_path}[/dim]")
-    if plan.tier2_features:
-        console.print(f"[dim]Local Tier 2 Policies updated at: {policies_path}[/dim]")
+    console.print(f"[dim]Local Agent Policies saved at: {policies_path}[/dim]")
 
 
 @app.command("discover")

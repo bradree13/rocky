@@ -117,7 +117,10 @@ Heuristic XML-diff compilers occasionally mis-infer edge cases (such as toggling
 3. During discovery, Rocky is strictly guarded by a **Read-Only Exploration Firewall**—it **never** clicks Send, Place Order, Pay, Delete, Cancel, Schedule, Log Out, or even Add to Cart during discovery; instead, it records every discovered staging button (`Add to Cart`, `Save Draft`) and commitment button (`Send`, `Checkout`, `Place Order`, `Request Refill`, `Book Appointment`) as mapped capability nodes.
 4. All captured XML is scrubbed by the **Local Deterministic PHI/PII Redactor** before being analyzed to generate a clean, plain-English **Discovered Feature List**.
 
-### Stage 3 — Feature-by-Feature Review & Two-Tier Approval
+### Stage 3 — Feature-by-Feature Review
+
+> **Missing-Feature Guided Rescan & 3-State Agent Permissions (Stage 2 & Stage 3):** After initial safe discovery, Rocky asks if any expected features are missing and runs a targeted safe rescan (`rescan_for_features` — prioritizing keyword matches, More/Menu drawers, and below-the-fold scrolling under the Discovery Firewall) to add them to the catalog. During review, the user assigns **every** discovered feature one of 3 explicit agent permission states persisted to `~/.config/rocky/policies.yaml` and `feature_plan.yaml`: **(1) Auto-approved for agent control**, **(2) Requires human approval** (*prior* with limits or *during* live operation), or **(3) Forbidden for any agent to use** (never generated & hard-denied server-side).
+ & Two-Tier Approval
 Rocky presents every discovered feature to the user clearly, grouped into **Tier 1 (Safe Autonomous)** and **Tier 2 (Human-Gated / Pre-Approved)**, and asks whether to implement each one:
 
 ```text

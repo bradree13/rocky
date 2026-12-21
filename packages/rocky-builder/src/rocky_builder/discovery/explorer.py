@@ -437,3 +437,256 @@ class SafeAppExplorer:
         )
         graph.save(self.out_dir / "app_graph.json")
         return graph
+
+    def _scroll_down_screen(self, nodes: list[UiNode]) -> bool:
+        """Scroll down once on the current screen to reveal below-the-fold sections."""
+        if not hasattr(self.device, "swipe"):
+            return False
+        try:
+            pool = app_nodes(nodes, self.package_name)
+            vp = ViewportMetrics.from_nodes(pool, package_name=self.package_name)
+            w, h = max(vp.screen_width, 800), max(vp.screen_height, 1280)
+            if hasattr(self.device, "screen_size"):
+                try:
+                    dw, dh = self.device.screen_size()
+                    if dw > 0 and dh > 0:
+                        w, h = dw, dh
+                except Exception:
+                    pass
+            cx = w // 2
+            y1 = int(h * 0.76)
+            y2 = int(h * 0.28)
+            self.device.swipe(cx, y1, cx, y2, duration=0.35)
+            time.sleep(self.step_pause)
+            return True
+        except Exception:
+            return False
+
+    def rescan_for_features(
+        self,
+        missing_hints: list[str],
+        *,
+        existing_graph: AppGraph | None = None,
+        max_extra_taps: int = 16,
+    ) -> AppGraph:
+        """Targeted safe read-only rescan focused on user-reported missing features.
+
+        Prioritizes keyword-matching elements, drawer/More/Account/Menu sections, and
+        below-the-fold scrolling while still enforcing the 3-bucket DiscoveryFirewall.
+        """
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        graph = existing_graph or AppGraph(
+            package_name=self.package_name,
+            mcp_name=self.mcp_name,
+            app_label=self.app_label,
+        )
+        cleaned_hints = [h.strip() for h in missing_hints if h and h.strip()]
+        keywords = {
+            tok
+            for hint in cleaned_hints
+            for tok in re.findall(r"[a-z0-9]{3,}", hint.lower())
+            if tok not in {"the", "and", "for", "with", "app", "screen", "feature", "button"}
+        }
+        menu_hints = ("more", "menu", "drawer", "account", "profile", "settings", "all", "browse", "explore", "services", "care", "shop")
+
+        self._emit(
+            f"Starting targeted safe rescan for missing features: {', '.join(cleaned_hints) or '(broad deeper scan)'}..."
+        )
+        self.device.wake_screen()
+        cur_pkg, _ = self.device.current_app()
+        if cur_pkg != self.package_name:
+            self.device.launch_app(self.package_name, stop_first=False, wait=1.5)
+
+        sig_to_id = {tuple(s.signature): s.screen_id for s in graph.screens}
+        existing_staging = {(b.screen_id, b.label, b.short_id) for b in graph.staging_boundaries}
+        existing_commit = {(b.screen_id, b.label, b.short_id) for b in graph.commit_boundaries}
+        tapped_global: set[str] = set()
+        taps_used = 0
+
+        def _merge_boundaries(scr: DiscoveredScreen) -> None:
+            for b in scr.staging_boundaries:
+                k = (b.screen_id, b.label, b.short_id)
+                if k not in existing_staging:
+                    existing_staging.add(k)
+                    graph.staging_boundaries.append(b)
+                    graph.blocked_staging_count += 1
+            for b in scr.commit_boundaries:
+                k = (b.screen_id, b.label, b.short_id)
+                if k not in existing_commit:
+                    existing_commit.add(k)
+                    graph.commit_boundaries.append(b)
+                    graph.blocked_commit_count += 1
+
+        def _score_node(n: UiNode) -> int | None:
+            raw_lbl = (n.content_desc or n.text or n.hint or "").strip()
+            low_lbl = raw_lbl.lower()
+            low_id = n.short_id.lower()
+            if low_lbl in BACK_NAV_LABELS:
+                return None
+            hay = f"{low_lbl} {low_id}"
+            # Priority 0: direct keyword hit on user's missing feature hint!
+            if keywords and any(kw in hay for kw in keywords):
+                return 0
+            # Priority 1: More / Menu / Drawer / Account / Care / Services containers
+            if any(mh in hay for mh in menu_hints):
+                return 1
+            # Priority 2: any other safe clickable navigation/disclosure item
+            if any(h in low_id for h in NAV_CHROME_HINTS) or any(h in low_lbl for h in DISCLOSURE_HINTS):
+                return 2
+            return 3
+
+        def _scan_current(depth: int, nav_path: list[str]) -> None:
+            nonlocal taps_used
+            if taps_used >= max_extra_taps or depth > self.max_depth + 1:
+                return
+
+            nodes = self.device.dump_nodes()
+            cur_sig = tuple(_screen_signature(nodes, self.package_name))
+            if cur_sig not in sig_to_id:
+                new_id = f"screen_{len(graph.screens):02d}"
+                scr, nodes, _ = self._capture_screen(screen_id=new_id, depth=depth, nav_path=nav_path)
+                graph.screens.append(scr)
+                sig_to_id[cur_sig] = new_id
+                _merge_boundaries(scr)
+                self._emit(f"  [Rescan found {new_id}] {scr.title}")
+            else:
+                new_id = sig_to_id[cur_sig]
+
+            # Build prioritized safe candidates (strictly guarded by DiscoveryFirewall!)
+            def _collect_candidates(live_nodes: list[UiNode]) -> list[tuple[UiNode, int]]:
+                cands: list[tuple[UiNode, int]] = []
+                for n in sort_visual(app_nodes(live_nodes, self.package_name)):
+                    if not n.clickable or not n.enabled:
+                        continue
+                    dec = self.firewall.classify(n, screen_nodes=live_nodes)
+                    if not dec.allowed_during_discovery:
+                        continue
+                    prio = _score_node(n)
+                    if prio is not None and prio <= 2:
+                        cands.append((n, prio))
+                cands.sort(key=lambda pair: pair[1])
+                return cands
+
+            candidates = _collect_candidates(nodes)
+
+            # Also try scrolling down once to uncover below-the-fold sections matching hints!
+            if self._scroll_down_screen(nodes):
+                scrolled_nodes = self.device.dump_nodes()
+                scrolled_sig = tuple(_screen_signature(scrolled_nodes, self.package_name))
+                if scrolled_sig != cur_sig and scrolled_sig not in sig_to_id:
+                    scroll_id = f"screen_{len(graph.screens):02d}"
+                    s_scr, _, _ = self._capture_screen(
+                        screen_id=scroll_id,
+                        depth=depth,
+                        nav_path=[*nav_path, "(scrolled)"],
+                    )
+                    graph.screens.append(s_scr)
+                    sig_to_id[scrolled_sig] = scroll_id
+                    _merge_boundaries(s_scr)
+                    self._emit(f"  [Rescan scrolled {scroll_id}] {s_scr.title}")
+                # Merge newly revealed high-priority candidates
+                for n, prio in _collect_candidates(scrolled_nodes):
+                    if prio <= 1:
+                        candidates.insert(0, (n, prio))
+
+            for cand_node, prio in candidates:
+                if taps_used >= max_extra_taps:
+                    break
+                tap_key = f"{new_id}:{cand_node.short_id or (cand_node.content_desc or cand_node.text).strip()}"
+                if tap_key in tapped_global:
+                    continue
+
+                # Re-verify target exists live & passes firewall right before tapping
+                live_nodes = self.device.dump_nodes()
+                live_pool = app_nodes(live_nodes, self.package_name)
+                live_target = next(
+                    (
+                        n
+                        for n in live_pool
+                        if n.clickable
+                        and n.enabled
+                        and (
+                            (cand_node.short_id and n.short_id == cand_node.short_id)
+                            or (
+                                (cand_node.content_desc or cand_node.text)
+                                and (n.content_desc or n.text) == (cand_node.content_desc or cand_node.text)
+                            )
+                        )
+                    ),
+                    None,
+                )
+                if live_target is None:
+                    continue
+                if not self.firewall.classify(live_target, screen_nodes=live_nodes).allowed_during_discovery:
+                    continue
+
+                tapped_global.add(tap_key)
+                taps_used += 1
+                graph.taps_executed += 1
+                red_lbl = self.redactor.redact_text(live_target.content_desc or live_target.text or live_target.short_id)
+                self._emit(f"  [Rescan Tap {taps_used}/{max_extra_taps}] -> '{red_lbl}'")
+                self.device.tap_node(live_target, pause=self.step_pause)
+
+                if self._return_to_package():
+                    graph.external_escapes_recovered += 1
+                    continue
+
+                after_nodes = self.device.dump_nodes()
+                after_sig = tuple(_screen_signature(after_nodes, self.package_name))
+                if after_sig not in sig_to_id:
+                    dest_id = f"screen_{len(graph.screens):02d}"
+                    dest_path = [*nav_path, red_lbl]
+                    dest_scr, _, _ = self._capture_screen(screen_id=dest_id, depth=depth + 1, nav_path=dest_path)
+                    graph.screens.append(dest_scr)
+                    sig_to_id[after_sig] = dest_id
+                    _merge_boundaries(dest_scr)
+                    graph.edges.append(
+                        DiscoveredEdge(
+                            from_screen=new_id,
+                            to_screen=dest_id,
+                            via_label=red_lbl,
+                            via_id=live_target.short_id if is_stable_resource_id(live_target.short_id) else "",
+                        )
+                    )
+                    self._emit(f"  [Rescan discovered {dest_id}] {dest_scr.title}")
+                    # Recurse one level inside newly opened menus/sections (e.g. More -> Billing History)
+                    if depth < self.max_depth + 1 and prio <= 1:
+                        _scan_current(depth + 1, dest_path)
+
+                self.device.press_back(pause=self.step_pause)
+                if self._return_to_package():
+                    graph.external_escapes_recovered += 1
+
+        _scan_current(depth=0, nav_path=["Rescan"])
+
+        for h in cleaned_hints:
+            if h not in graph.rescan_hints:
+                graph.rescan_hints.append(h)
+        graph.save(self.out_dir / "app_graph.json")
+        return graph
+
+    def capture_user_shown_screen(
+        self,
+        hint: str,
+        *,
+        existing_graph: AppGraph,
+    ) -> AppGraph:
+        """Capture a screen the user navigated to manually on the tablet for a missing feature."""
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        new_id = f"screen_{len(existing_graph.screens):02d}"
+        scr, _, _ = self._capture_screen(
+            screen_id=new_id,
+            depth=1,
+            nav_path=["User Shown", hint.strip() or new_id],
+        )
+        existing_graph.screens.append(scr)
+        for b in scr.staging_boundaries:
+            existing_graph.staging_boundaries.append(b)
+            existing_graph.blocked_staging_count += 1
+        for b in scr.commit_boundaries:
+            existing_graph.commit_boundaries.append(b)
+            existing_graph.blocked_commit_count += 1
+        if hint.strip() and hint.strip() not in existing_graph.rescan_hints:
+            existing_graph.rescan_hints.append(hint.strip())
+        existing_graph.save(self.out_dir / "app_graph.json")
+        return existing_graph
