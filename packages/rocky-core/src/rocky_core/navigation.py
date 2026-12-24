@@ -21,24 +21,48 @@ class SessionRequiredError(RuntimeError):
     """Raised when the app is not in an authenticated session."""
 
 
+LOADING_ID_HINTS = ("shimmer", "progress_bar", "progressbar", "spinner", "loading")
+LOADING_TEXT_HINTS = ("loading", "stay tuned", "please wait")
+
+
+def is_loading_screen(
+    nodes: Sequence[UiNode],
+    package_name: str | None = None,
+) -> bool:
+    """Return True when the foreground app is displaying a loading shimmer, spinner, or placeholder."""
+    anodes = app_nodes(nodes, package_name) if package_name else list(nodes)
+    if not anodes:
+        return True
+    for n in anodes:
+        sid = (n.short_id or "").lower()
+        if sid and any(h in sid for h in LOADING_ID_HINTS):
+            return True
+        if n.short_class == "ProgressBar":
+            return True
+        lbl = (n.label or "").strip().lower()
+        if lbl and len(lbl) < 40 and any(h in lbl for h in LOADING_TEXT_HINTS):
+            return True
+    return False
+
+
 def wait_settled(
     device: AndroidDevice,
     *,
     package_name: str | None = None,
     timeout: float = 10.0,
     poll: float = 0.5,
+    ready_check: Callable[[Sequence[UiNode]], bool] | None = None,
 ) -> list[UiNode]:
-    """Wait until non-system app nodes appear and loading indicators clear."""
+    """Wait until non-system app nodes appear and loading indicators/shimmers clear."""
     pkg = package_name or device.package_name
     deadline = time.monotonic() + timeout
     nodes = device.dump_nodes()
     while time.monotonic() < deadline:
         anodes = app_nodes(nodes, pkg)
         has_content = any(n.label for n in anodes)
-        is_loading = any(
-            "loading" in n.label.lower() and len(n.label) < 40 for n in anodes
-        )
-        if has_content and not is_loading:
+        loading = is_loading_screen(nodes, pkg)
+        ready = True if ready_check is None else bool(ready_check(nodes))
+        if has_content and not loading and ready:
             return nodes
         time.sleep(poll)
         nodes = device.dump_nodes()

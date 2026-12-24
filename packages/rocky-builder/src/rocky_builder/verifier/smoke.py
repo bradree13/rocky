@@ -82,7 +82,7 @@ async def _run_smoke_async(
                 all_ok = False
                 results.append(SmokeToolResult(tool_name=tname, ok=False, summary=str(res)[:200]))
                 continue
-            # Behavioral check: search tools must actually navigate off the Home screen
+            # Behavioral check: search tools must actually navigate off Home and wait past loading shimmers
             is_search = tname.startswith("search_") or tname.endswith("_search") or "_search_" in tname
             if is_search and isinstance(res, dict):
                 det = str(res.get("detected_screen") or "").strip().lower()
@@ -96,6 +96,19 @@ async def _run_smoke_async(
                         )
                     )
                     continue
+                raw_items = res.get("items") or res.get("products") or []
+                if isinstance(raw_items, list) and raw_items:
+                    blob = " ".join(str(x).lower() for x in raw_items)
+                    if ("shimmer" in blob or "stay tuned" in blob) and not res.get("products"):
+                        all_ok = False
+                        results.append(
+                            SmokeToolResult(
+                                tool_name=tname,
+                                ok=False,
+                                summary="Returned loading shimmer placeholder before search results settled.",
+                            )
+                        )
+                        continue
             results.append(SmokeToolResult(tool_name=tname, ok=True, summary=str(res)[:160]))
         except Exception as exc:
             all_ok = False

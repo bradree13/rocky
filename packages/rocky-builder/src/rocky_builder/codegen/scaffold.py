@@ -138,6 +138,7 @@ Zero hardcoded pixel coordinates; all lookups strip Android 16 launcher taskbars
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from rocky_core.device import UiNode
@@ -156,16 +157,25 @@ FORBIDDEN_FEATURES: frozenset[str] = frozenset({sorted([f.feature_id for f in pl
 
 
 def make_nav_chain(step_label: str, anchor_ids: Sequence[str] = ()) -> SelectorChain:
-    """Build a resilient SelectorChain preferring resource-ids, then exact labels, avoiding mutating CTAs."""
+    """Build a resilient SelectorChain preferring safe resource-ids, then exact labels, avoiding CTA collisions."""
     cands: list[Locator] = []
     low_step = step_label.strip().lower()
-    mutating_excludes = [
-        ex
-        for ex in ("add to cart", "add to bag", "buy now", "checkout", "place order", "remove", "delete")
-        if ex not in low_step
-    ]
+    mutating_ctas = ("add to cart", "add to bag", "buy now", "checkout", "place order", "remove", "delete")
+    mutating_id_hints = ("add_to_cart", "add_cart", "add_to_bag", "buy_now", "checkout", "place_order", "remove", "delete")
+    action_verbs = ("add", "buy", "checkout", "place", "remove", "delete", "save", "send", "submit", "book", "confirm")
+    step_tokens = [tok for tok in re.findall(r"[a-z0-9]+", low_step) if len(tok) >= 3]
+    step_verbs = [v for v in action_verbs if v in step_tokens]
+    is_mutating_step = any(cta in low_step for cta in mutating_ctas) or bool(step_verbs)
+    mutating_excludes = [ex for ex in mutating_ctas if ex not in low_step]
     for aid in anchor_ids:
-        if aid and (low_step in aid.lower() or any(tok in aid.lower() for tok in low_step.split() if len(tok) >= 3)):
+        if not aid:
+            continue
+        aid_low = aid.lower()
+        if not is_mutating_step and any(h in aid_low for h in mutating_id_hints):
+            continue
+        if is_mutating_step and step_verbs and not any(v in aid_low for v in step_verbs):
+            continue
+        if low_step in aid_low or any(tok in aid_low for tok in step_tokens):
             cands.append(Locator(resource_id=aid, clickable_only=True))
             cands.append(Locator(resource_id=aid, clickable_only=False))
     if step_label:
@@ -258,12 +268,11 @@ def {fn_name}(
             "items": [],
         }}
     meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
-    nodes = navigate_to_feature(
+    nodes, search_bar = _prepare_search_bar(
         device,
         nav_path=meta.get("nav_path", []),
         anchor_ids=meta.get("anchor_ids", []),
     )
-    search_bar = _find_top_search_bar(nodes)
     if search_bar is None:
         return {{
             "ok": False,
@@ -274,12 +283,7 @@ def {fn_name}(
             "detected_screen": detect_screen(nodes, PACKAGE_NAME),
             "items": [],
         }}
-    device.tap_node(search_bar, pause=1.0)
-    nodes = device.dump_nodes()
-    active_input = _find_top_search_bar(nodes) or search_bar
-    device.set_field_text(active_input, clean_query, clear_first=True)
-    device.press_enter(pause=1.8)
-    nodes = device.dump_nodes()
+    nodes = _submit_search(device, search_bar, clean_query)
     items = collect_scrolled_records(device, initial_nodes=nodes, limit=limit, max_scrolls=max_scrolls)
     return {{
         "ok": True,
@@ -307,21 +311,21 @@ def {fn_name}(
     if index < 0:
         raise ValueError("index must be >= 0.")
     meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
-    nodes = navigate_to_feature(
-        device,
-        nav_path=meta.get("nav_path", []),
-        anchor_ids=meta.get("anchor_ids", []),
-    )
     clean_query = (query or "").strip()
     if clean_query:
-        search_bar = _find_top_search_bar(nodes)
+        nodes, search_bar = _prepare_search_bar(
+            device,
+            nav_path=meta.get("nav_path", []),
+            anchor_ids=meta.get("anchor_ids", []),
+        )
         if search_bar is not None:
-            device.tap_node(search_bar, pause=1.0)
-            nodes = device.dump_nodes()
-            active_input = _find_top_search_bar(nodes) or search_bar
-            device.set_field_text(active_input, clean_query, clear_first=True)
-            device.press_enter(pause=1.8)
-            nodes = device.dump_nodes()
+            nodes = _submit_search(device, search_bar, clean_query)
+    else:
+        nodes = navigate_to_feature(
+            device,
+            nav_path=meta.get("nav_path", []),
+            anchor_ids=meta.get("anchor_ids", []),
+        )
     items = collect_scrolled_records(device, initial_nodes=nodes, limit=limit, max_scrolls=max_scrolls)
     return {{
         "ok": True,
@@ -336,6 +340,11 @@ def {fn_name}(
 '''
             )
         elif archetype == "cart_add":
+            fulfillment_hint = (
+                "pickup"
+                if "pickup" in fn_name
+                else ("shipping" if "shipping" in fn_name else ("delivery" if "delivery" in fn_name else ""))
+            )
             fn_blocks.append(
                 f'''
 def {fn_name}(
@@ -353,35 +362,51 @@ def {fn_name}(
     if index < 0:
         raise ValueError("index must be >= 0.")
     meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
-    nodes = navigate_to_feature(
-        device,
-        nav_path=meta.get("nav_path", []),
-        anchor_ids=meta.get("anchor_ids", []),
-    )
     search_term = (item_number or query).strip().lstrip("#")
     if search_term:
-        search_bar = _find_top_search_bar(nodes)
+        nodes, search_bar = _prepare_search_bar(
+            device,
+            nav_path=meta.get("nav_path", []),
+            anchor_ids=meta.get("anchor_ids", []),
+        )
         if search_bar is not None:
-            device.tap_node(search_bar, pause=1.0)
-            nodes = device.dump_nodes()
-            active_input = _find_top_search_bar(nodes) or search_bar
-            device.set_field_text(active_input, search_term, clear_first=True)
-            device.press_enter(pause=1.8)
-            nodes = device.dump_nodes()
+            nodes = _submit_search(device, search_bar, search_term)
+    else:
+        nodes = navigate_to_feature(
+            device,
+            nav_path=meta.get("nav_path", []),
+            anchor_ids=meta.get("anchor_ids", []),
+        )
+    fulfillment = {fulfillment_hint!r}
+    if fulfillment:
+        ff_btn = _find_fulfillment_toggle(nodes, fulfillment)
+        if ff_btn is not None:
+            device.tap_node(ff_btn, pause=0.8)
+            nodes = wait_settled(device, package_name=PACKAGE_NAME, timeout=5.0)
     boundary = meta.get("boundary_label") or "Add to Cart"
-    staged = False
-    if boundary:
-        chain = make_nav_chain(boundary, meta.get("anchor_ids", []))
-        btn = chain.resolve(nodes, package=PACKAGE_NAME)
-        if btn is not None:
-            device.tap_node(btn, pause=1.2)
-            nodes = device.dump_nodes()
-            staged = True
+    add_buttons = _find_add_to_cart_buttons(nodes, boundary_label=boundary)
+    if not add_buttons:
+        return {{
+            "ok": False,
+            "feature": {fn_name!r},
+            "bucket": "tier1_stage",
+            "staged": False,
+            "error": f"Could not locate '{{boundary}}' CTA button on the current screen.",
+            "item_number": item_number,
+            "query": query,
+            "quantity": quantity,
+            "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+            "items": extract_visible_records(nodes, limit=limit),
+        }}
+    chosen_btn = add_buttons[min(index, len(add_buttons) - 1)]
+    device.tap_node(chosen_btn, pause=1.4)
+    nodes = wait_settled(device, package_name=PACKAGE_NAME, timeout=6.0)
     return {{
         "ok": True,
         "feature": {fn_name!r},
         "bucket": "tier1_stage",
-        "staged": staged,
+        "staged": True,
+        "fulfillment": fulfillment or None,
         "item_number": item_number,
         "query": query,
         "quantity": quantity,
@@ -469,7 +494,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from rocky_core.device import AndroidDevice, UiNode
-from rocky_core.navigation import scroll_down
+from rocky_core.navigation import scroll_down, wait_settled
 from rocky_core.selectors import find_clickable_ancestor
 from rocky_core.viewport import ViewportMetrics, app_nodes, sort_visual
 
@@ -509,6 +534,83 @@ def _find_top_search_bar(nodes: Sequence[UiNode]) -> UiNode | None:
         if low and any(k in low for k in ("search", "what can we help you find", "find")):
             return find_clickable_ancestor(pool, n, max_height=top_band, package=PACKAGE_NAME)
     return None
+
+
+def _prepare_search_bar(
+    device: AndroidDevice,
+    *,
+    nav_path: Sequence[str] = (),
+    anchor_ids: Sequence[str] = (),
+) -> tuple[list[UiNode], UiNode | None]:
+    """Ensure app is foreground and find a top search bar directly before falling back to nav_path."""
+    device.wake_screen()
+    cur_pkg, _ = device.current_app()
+    if cur_pkg != PACKAGE_NAME:
+        device.launch_app(PACKAGE_NAME, stop_first=False, wait=1.8)
+    nodes = device.dump_nodes()
+    bar = _find_top_search_bar(nodes)
+    if bar is not None:
+        return nodes, bar
+    nodes = navigate_to_feature(device, nav_path=nav_path, anchor_ids=anchor_ids)
+    return nodes, _find_top_search_bar(nodes)
+
+
+def _submit_search(device: AndroidDevice, search_bar: UiNode, query: str) -> list[UiNode]:
+    """Focus search bar, enter query, press enter, and wait until loading shimmers clear."""
+    device.tap_node(search_bar, pause=0.9)
+    nodes = device.dump_nodes()
+    active_input = _find_top_search_bar(nodes) or search_bar
+    device.set_field_text(active_input, query, clear_first=True)
+    device.press_enter(pause=1.2)
+    return wait_settled(device, package_name=PACKAGE_NAME, timeout=8.0)
+
+
+def _find_fulfillment_toggle(nodes: Sequence[UiNode], fulfillment: str) -> UiNode | None:
+    """Locate a Pickup / Shipping / Delivery fulfillment selector if visible on the current screen."""
+    target = (fulfillment or "").strip().lower()
+    if not target:
+        return None
+    pool = sort_visual(app_nodes(nodes, PACKAGE_NAME))
+    for n in pool:
+        sid = (n.short_id or "").lower()
+        if target in sid and ("fulfill" in sid or "tile" in sid or "tab" in sid) and n.clickable:
+            return n
+    for n in pool:
+        txt = (n.text or "").strip().lower()
+        desc = (n.content_desc or "").strip().lower()
+        if txt == target or desc.startswith(f"{{target}},"):
+            return find_clickable_ancestor(pool, n, package=PACKAGE_NAME)
+    return None
+
+
+def _find_add_to_cart_buttons(nodes: Sequence[UiNode], *, boundary_label: str = "Add to Cart") -> list[UiNode]:
+    """Locate real 'Add to cart' CTA buttons in visual order, never matching cart icon/tab."""
+    pool = sort_visual(app_nodes(nodes, PACKAGE_NAME))
+    want = (boundary_label or "add to cart").strip().lower()
+    blocked_ids = ("cart_summary", "tab_cart", "cart_icon", "heart", "favorite", "wishlist")
+    matches: list[UiNode] = []
+    seen_bounds: set[tuple[int, int, int, int]] = set()
+    for n in pool:
+        sid = (n.short_id or "").lower()
+        if any(b in sid for b in blocked_ids):
+            continue
+        txt = (n.text or "").strip().lower()
+        desc = (n.content_desc or "").strip().lower()
+        is_cta = (
+            txt == want
+            or txt in ("add to cart", "add to bag")
+            or desc.startswith("add to cart")
+            or ("add_cart" in sid or "add_to_cart" in sid)
+        )
+        if not is_cta:
+            continue
+        target = find_clickable_ancestor(pool, n, package=PACKAGE_NAME)
+        if any(b in (target.short_id or "").lower() for b in blocked_ids):
+            continue
+        if target.bounds not in seen_bounds:
+            seen_bounds.add(target.bounds)
+            matches.append(target)
+    return matches
 
 
 def extract_visible_records(nodes: Sequence[UiNode], *, limit: int = 25) -> list[dict[str, Any]]:
@@ -1019,6 +1121,9 @@ HARD RULES (validated immediately by AST + flat-schema check):
 - ZERO hardcoded pixel coordinates (`tap_xy`, `click`, raw `swipe`). Use `ViewportMetrics` ratios and bounding-box containment.
 - ZERO `print(...)` statements (stdout is reserved for MCP stdio!).
 - ZERO references to `com.android.systemui` or `com.android.launcher3`.
+- Always wait for loading shimmers / progress bars to clear (`wait_settled`) before scraping search results or detail pages.
+- NEVER match cart icon / summary views (`cart_summary_view`, `tab_cart`) when locating an `Add to cart` CTA button; return `ok=False` if no real CTA button is found.
+- For retail/shopping apps, parse structured product cards (title, price, unit price, rating, stock, fulfillment) and structured cart summaries, and honor `index`, `quantity`, and fulfillment (`pickup` vs `shipping`).
 - Output updated file(s) using exact markers:
   ```python path=selectors.py
   <full file contents>

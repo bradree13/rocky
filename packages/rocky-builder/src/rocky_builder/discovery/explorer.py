@@ -18,6 +18,7 @@ from pathlib import Path
 
 from rocky_core.device import AndroidDevice, UiNode, parse_hierarchy
 from rocky_core.driver import is_stable_resource_id
+from rocky_core.navigation import is_loading_screen
 from rocky_core.selectors import effective_node_label
 from rocky_core.viewport import ViewportMetrics, app_nodes, sort_visual
 
@@ -37,6 +38,22 @@ ProgressCallback = Callable[[str], None]
 NAV_CHROME_HINTS = ("tab", "nav", "bottom", "menu", "home", "drawer", "bar")
 DISCLOSURE_HINTS = ("view all", "see all", "show all", "view details", "see more", "show more", "more")
 BACK_NAV_LABELS = frozenset({"navigate up", "back", "go back", "close", "dismiss", "cancel", "up"})
+_VOLATILE_BADGE_SUFFIX_RE = re.compile(
+    r"(?:\s*\(\s*\d+\s*(?:unread|new|items?)\s*\)|\s*,\s*(?:new\s+notification|\d+\s+items?)).*$",
+    re.IGNORECASE,
+)
+_CART_COUNT_DESC_RE = re.compile(r"^cart\s+contains\s+\d+\s+items?\b.*$", re.IGNORECASE)
+
+
+def _clean_nav_label(label: str, short_id: str = "") -> str:
+    """Strip volatile runtime counts/badges (e.g. 'Cart contains 0 items', '(16 unread)') from nav_path labels."""
+    clean = " ".join((label or "").split()).strip()
+    if not clean:
+        return short_id
+    if _CART_COUNT_DESC_RE.match(clean):
+        return "Cart"
+    stripped = _VOLATILE_BADGE_SUFFIX_RE.sub("", clean).strip(" ,:-")
+    return stripped or clean
 
 
 def _screen_signature(nodes: list[UiNode], package_name: str) -> list[str]:
@@ -99,6 +116,7 @@ class SafeAppExplorer:
         max_depth: int = 2,
         max_taps: int = 24,
         step_pause: float = 1.2,
+        settle_timeout: float = 4.0,
         on_progress: ProgressCallback | None = None,
     ) -> None:
         self.device = device
@@ -115,7 +133,23 @@ class SafeAppExplorer:
         self.max_depth = max_depth
         self.max_taps = max_taps
         self.step_pause = step_pause
+        self.settle_timeout = settle_timeout
         self.on_progress = on_progress
+
+    def _dump_settled_xml(self) -> tuple[str, list[UiNode]]:
+        """Dump hierarchy, polling briefly if the screen is still rendering a loading shimmer."""
+        raw_xml = self.device.dump_xml()
+        nodes = parse_hierarchy(raw_xml)
+        if self.settle_timeout <= 0 or not is_loading_screen(nodes, self.package_name):
+            return raw_xml, nodes
+        deadline = time.monotonic() + self.settle_timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            raw_xml = self.device.dump_xml()
+            nodes = parse_hierarchy(raw_xml)
+            if not is_loading_screen(nodes, self.package_name):
+                break
+        return raw_xml, nodes
 
     def _emit(self, msg: str) -> None:
         if self.on_progress is not None:
@@ -129,8 +163,7 @@ class SafeAppExplorer:
         nav_path: list[str],
     ) -> tuple[DiscoveredScreen, list[UiNode], list[tuple[UiNode, int]]]:
         """Dump live screen, locally redact XML, classify all elements, and rank safe read targets."""
-        raw_xml = self.device.dump_xml()
-        nodes = parse_hierarchy(raw_xml)
+        raw_xml, nodes = self._dump_settled_xml()
         pkg, activity = self.device.current_app()
         cur_pkg = pkg or self.package_name
         pool = app_nodes(nodes, cur_pkg)
@@ -385,7 +418,10 @@ class SafeAppExplorer:
 
                 visited_keys.add(tap_key)
                 taps_executed += 1
-                red_label = self.redactor.redact_text(live_eff_lbl or live_target.short_id)
+                red_label = _clean_nav_label(
+                    self.redactor.redact_text(live_eff_lbl or live_target.short_id),
+                    short_id=live_target.short_id,
+                )
                 self._emit(f"  [Tap {taps_executed}/{self.max_taps}] {parent.screen_id} -> '{red_label}'")
                 self.device.tap_node(live_target, pause=self.step_pause)
 
@@ -394,7 +430,7 @@ class SafeAppExplorer:
                     escapes_recovered += 1
                     continue
 
-                after_nodes = self.device.dump_nodes()
+                _, after_nodes = self._dump_settled_xml()
                 after_sig = tuple(_screen_signature(after_nodes, self.package_name))
 
                 if after_sig in sig_to_screen_id:

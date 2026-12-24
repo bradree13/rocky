@@ -357,3 +357,95 @@ def test_compose_firewall_redactor_and_exact_nav_chain(tmp_path: Path) -> None:
     skw = _smoke_kwargs_for_tool("search_products", tools["search_products"].fn, "outlet")
     assert skw["query"] == "outlet"
     assert skw["max_scrolls"] == 0
+
+
+def test_onboarding_hardening_shimmer_clean_nav_and_no_cart_icon_collision(tmp_path: Path) -> None:
+    """Verify shimmer detection, volatile badge nav-label cleanup, and Add-to-Cart vs cart_summary_view safety."""
+    import importlib
+    from unittest.mock import MagicMock
+
+    from rocky_builder.discovery.explorer import _clean_nav_label
+    from rocky_core.device import parse_hierarchy
+    from rocky_core.library_loader import load_bridge_module
+    from rocky_core.navigation import is_loading_screen
+
+    # 1. Volatile runtime badge/count cleanup for nav_path
+    assert _clean_nav_label("Cart contains 0 items, order total is $0.00 0 $0.00") == "Cart"
+    assert _clean_nav_label("Messages (16 unread)") == "Messages"
+    assert _clean_nav_label("Account, New notification") == "Account"
+
+    # 2. Loading shimmer detection catches Walmart-style shimmer layouts and ProgressBars
+    shimmer_xml = (
+        "<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation='0'>"
+        '<node index="0" text="Away we go! Stay tuned…" resource-id="com.shop.app:id/product_tab_header" '
+        'class="android.widget.TextView" package="com.shop.app" content-desc="" '
+        'clickable="false" enabled="true" password="false" bounds="[16,140][400,180]" />'
+        '<node index="1" text="" resource-id="com.shop.app:id/product_tab_shimmer_layout" '
+        'class="android.widget.FrameLayout" package="com.shop.app" content-desc="Loading" '
+        'clickable="false" enabled="true" password="false" bounds="[0,200][800,1100]" />'
+        "</hierarchy>"
+    )
+    assert is_loading_screen(parse_hierarchy(shimmer_xml), "com.shop.app") is True
+
+    # 3. make_nav_chain("Add to Cart", ["cart_summary_view"]) MUST NEVER tap cart_summary_view!
+    plan = FeaturePlan(
+        package_name="com.shop.app",
+        mcp_name="shop-cart-test",
+        app_label="Shop Cart Test",
+        tier1_features=[
+            ApprovedFeature(
+                feature_id="add_to_cart_for_pickup",
+                tool_name="add_to_cart_for_pickup",
+                title="Add to Cart for Pickup",
+                description="Add product to cart for pickup.",
+                bucket="tier1_stage",
+                runtime_tier="tier1_safe",
+                screen_ids=["screen_00"],
+                nav_path=["Home"],
+                anchor_ids=["search_view", "cart_summary_view"],
+            ),
+        ],
+    )
+    spec_path = tmp_path / "cart_work" / "mcp_spec.md"
+    plan.save_markdown(spec_path)
+    lib_dir = tmp_path / "cart_lib"
+    res = scaffold_tier1_bridge(spec_path, library_dir=lib_dir, use_agy_refine=False)
+    mod = load_bridge_module(res.bridge_dir)
+    selectors_mod = importlib.import_module(f"{mod.__package__}.selectors")
+    flows_mod = importlib.import_module(f"{mod.__package__}.flows.tier1_safe")
+
+    cart_header_and_cta_xml = (
+        "<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation='0'>"
+        '<node index="0" text="" resource-id="com.shop.app:id/cart_summary_view" '
+        'class="android.view.ViewGroup" package="com.shop.app" content-desc="Cart contains 0 items" '
+        'clickable="true" enabled="true" password="false" bounds="[728,24][792,84]" />'
+        '<node index="1" text="" resource-id="com.shop.app:id/add_to_cart" '
+        'class="android.widget.FrameLayout" package="com.shop.app" content-desc="" '
+        'clickable="true" enabled="true" password="false" bounds="[408,1112][784,1152]" />'
+        '<node index="2" text="Add to cart" resource-id="com.shop.app:id/textview_add_cart_cta" '
+        'class="android.widget.Button" package="com.shop.app" content-desc="Add to cart" '
+        'clickable="false" enabled="true" password="false" bounds="[557,1112][636,1152]" />'
+        "</hierarchy>"
+    )
+    nodes = parse_hierarchy(cart_header_and_cta_xml)
+    chosen = selectors_mod.make_nav_chain("Add to Cart", ["search_view", "cart_summary_view"]).resolve(
+        nodes, package="com.shop.app"
+    )
+    assert chosen is not None
+    assert chosen.short_id == "add_to_cart"  # NEVER cart_summary_view!
+
+    # 4. If no Add-to-Cart button exists (only cart_summary_view), add_to_cart_for_pickup returns ok=False
+    no_cta_xml = (
+        "<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation='0'>"
+        '<node index="0" text="" resource-id="com.shop.app:id/cart_summary_view" '
+        'class="android.view.ViewGroup" package="com.shop.app" content-desc="Cart contains 0 items" '
+        'clickable="true" enabled="true" password="false" bounds="[728,24][792,84]" />'
+        "</hierarchy>"
+    )
+    mock_dev = MagicMock()
+    mock_dev.package_name = "com.shop.app"
+    mock_dev.current_app.return_value = ("com.shop.app", ".MainActivity")
+    mock_dev.dump_nodes.side_effect = lambda: parse_hierarchy(no_cta_xml)
+    out = flows_mod.add_to_cart_for_pickup(mock_dev)
+    assert out["ok"] is False and out["staged"] is False
+    mock_dev.tap_node.assert_not_called()
