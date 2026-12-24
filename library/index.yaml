@@ -10,3 +10,13 @@ bridges:
     forbidden_count: 0
     status: phase_b_ready
     updated_at: '2026-12-21T04:00:32.277614+00:00'
+  lowes:
+    mcp_name: lowes
+    apk_package: com.lowes.android
+    app_label: Lowes
+    bridge_dir: lowes
+    tier1_tool_count: 8
+    tier2_tool_count: 0
+    forbidden_count: 0
+    status: phase_a_ready
+    updated_at: '2026-12-24T06:28:06.621291+00:00'
