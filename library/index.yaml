@@ -20,3 +20,13 @@ bridges:
     forbidden_count: 0
     status: phase_a_ready
     updated_at: '2026-12-24T06:28:06.621291+00:00'
+  walmart:
+    mcp_name: walmart
+    apk_package: com.walmart.android
+    app_label: Walmart
+    bridge_dir: walmart
+    tier1_tool_count: 12
+    tier2_tool_count: 0
+    forbidden_count: 0
+    status: phase_a_ready
+    updated_at: '2026-12-24T17:17:57.664900+00:00'
