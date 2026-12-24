@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from rocky_core.device import UiNode
+from rocky_core.selectors import effective_node_label
+from rocky_core.viewport import app_nodes
 
 ActionBucket = Literal["tier1_read", "tier1_stage", "tier2_commit", "system_blocked"]
 
@@ -108,7 +110,10 @@ GENERIC_FORM_SUBMIT_RE = re.compile(
 )
 
 # Search-only EditTexts do NOT turn a screen into a mutating form
-SEARCH_FIELD_HINT_RE = re.compile(r"\b(?:search|find|filter|query|lookup|look\s+up)\b", re.I)
+SEARCH_FIELD_HINT_RE = re.compile(
+    r"\b(?:search|find|filter|query|lookup|look\s+up|what\s+can\s+we\s+help\s+you\s+find)\b",
+    re.I,
+)
 
 # Screen text cues indicating a screen is a commitment form (checkout, message composer, booking)
 COMMIT_FORM_CONTEXT_RE = re.compile(
@@ -133,15 +138,15 @@ class DiscoveryFirewall:
 
     def screen_has_mutating_form(self, screen_nodes: Sequence[UiNode]) -> tuple[bool, bool]:
         """Return `(has_non_search_inputs, is_commit_context)` for the current screen."""
+        pool = app_nodes(screen_nodes, self.target_package) if self.target_package else list(screen_nodes)
         non_search_edits = 0
         blob_parts: list[str] = []
-        for n in screen_nodes:
-            if n.package and self.target_package and n.package != self.target_package:
-                continue
+        for n in pool:
             if n.label:
                 blob_parts.append(n.label)
             if "edittext" in n.class_name.lower():
-                hay = f"{n.short_id} {n.content_desc} {n.hint} {n.text}"
+                eff = effective_node_label(n, pool)
+                hay = f"{n.short_id} {n.content_desc} {n.hint} {n.text} {eff}"
                 if not SEARCH_FIELD_HINT_RE.search(hay):
                     non_search_edits += 1
         is_commit_ctx = bool(COMMIT_FORM_CONTEXT_RE.search(" ".join(blob_parts)))
@@ -170,8 +175,12 @@ class DiscoveryFirewall:
                 matched_rule="foreign_package",
             )
 
-        # Combine visible text, content_desc, hint, and short_id for zero-false-allow matching
-        label_text = " ".join(part.strip() for part in (node.text, node.content_desc, node.hint) if part and part.strip())
+        # Combine visible text, content_desc, hint, Compose child labels, and short_id for zero-false-allow matching
+        own_label = " ".join(part.strip() for part in (node.text, node.content_desc, node.hint) if part and part.strip())
+        if not own_label and screen_nodes:
+            pool = app_nodes(screen_nodes, self.target_package) if self.target_package else list(screen_nodes)
+            own_label = effective_node_label(node, pool)
+        label_text = own_label
         id_norm = node.short_id.lower().replace("-", "_")
         id_words = id_norm.replace("_", " ")
         combined = f"{label_text} {id_words}".strip()

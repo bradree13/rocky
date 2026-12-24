@@ -250,3 +250,110 @@ def test_bounded_repair_fixes_ast_violation_and_caps_iterations(tmp_path: Path) 
     assert v_res.ok is True
     assert v_res.iterations_used == 2  # Iter 1 detected print(), patched; Iter 2 passed cleanly!
     mock_agy.assert_called_once()
+
+
+def test_compose_firewall_redactor_and_exact_nav_chain(tmp_path: Path) -> None:
+    """Verify Compose unlabeled containers, salutation redaction, exact nav matching, and smart codegen."""
+    from rocky_builder.codegen.scaffold import _compact_fixture_summary
+    from rocky_builder.discovery.firewall import DiscoveryFirewall
+    from rocky_builder.discovery.models import ApprovedFeature, FeaturePlan
+    from rocky_builder.redactor import LocalPhiRedactor
+    from rocky_builder.verifier.smoke import _smoke_kwargs_for_tool
+    from rocky_core.device import parse_hierarchy
+    from rocky_core.library_loader import load_bridge_module
+
+    # 1. Salutation PII redaction preserves generic phrases but scrubs personal names
+    red = LocalPhiRedactor()
+    assert red.redact_text("Hi, Renea") == "Hi, User"
+    assert red.redact_text("Welcome back, Jordan") == "Welcome back, User"
+    assert red.redact_text("Hi, there") == "Hi, there"
+
+    # 2. Jetpack Compose clickable View wrapping 'Add to Cart' MUST be blocked as tier1_stage
+    compose_xml = (
+        "<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation='0'>"
+        '<node index="0" text="" resource-id="" class="android.view.View" package="com.shop.app" '
+        'content-desc="" clickable="true" enabled="true" password="false" bounds="[300,900][500,960]" />'
+        '<node index="1" text="Add to Cart" resource-id="" class="android.widget.TextView" package="com.shop.app" '
+        'content-desc="" clickable="false" enabled="true" password="false" bounds="[320,915][480,945]" />'
+        '<node index="2" text="" resource-id="" class="android.view.View" package="com.shop.app" '
+        'content-desc="" clickable="true" enabled="true" password="false" bounds="[320,1144][480,1224]" />'
+        '<node index="3" text="Cart" resource-id="" class="android.widget.TextView" package="com.shop.app" '
+        'content-desc="" clickable="false" enabled="true" password="false" bounds="[385,1193][415,1207]" />'
+        "</hierarchy>"
+    )
+    nodes = parse_hierarchy(compose_xml)
+    fw = DiscoveryFirewall(target_package="com.shop.app")
+    add_btn_container = nodes[0]
+    cart_tab_container = nodes[2]
+    dec_add = fw.classify(add_btn_container, screen_nodes=nodes)
+    assert dec_add.bucket == "tier1_stage" and dec_add.allowed_during_discovery is False
+    dec_cart = fw.classify(cart_tab_container, screen_nodes=nodes)
+    assert dec_cart.bucket == "tier1_read" and dec_cart.allowed_during_discovery is True
+
+    # 3. Compact XML summary retains actionable controls in compact form
+    summary = _compact_fixture_summary(compose_xml, "com.shop.app")
+    assert "Add to Cart" in summary and "Cart" in summary
+
+    # 4. Generated bridge uses exact-match nav_chain (never matches 'Add to Cart' for 'Cart'),
+    #    calls scroll_down(device) cleanly, and exposes query / item_number / quantity schemas
+    plan = FeaturePlan(
+        package_name="com.shop.app",
+        mcp_name="shop-app",
+        app_label="Shop App",
+        tier1_features=[
+            ApprovedFeature(
+                feature_id="search_products",
+                tool_name="search_products",
+                title="Search Products",
+                description="Search catalog products.",
+                bucket="tier1_read",
+                runtime_tier="tier1_safe",
+                screen_ids=["screen_00"],
+                nav_path=["Home"],
+            ),
+            ApprovedFeature(
+                feature_id="add_to_cart_for_pickup",
+                tool_name="add_to_cart_for_pickup",
+                title="Add to Cart for Pickup",
+                description="Add item to cart for store pickup.",
+                bucket="tier1_stage",
+                runtime_tier="tier1_safe",
+                screen_ids=["screen_00"],
+                nav_path=["Home"],
+            ),
+        ],
+    )
+    spec_path = tmp_path / "shop_work" / "mcp_spec.md"
+    plan.save_markdown(spec_path)
+    lib_dir = tmp_path / "shop_lib"
+    res = scaffold_tier1_bridge(spec_path, library_dir=lib_dir, use_agy_refine=False)
+
+    flows_src = (res.bridge_dir / "flows" / "tier1_safe.py").read_text(encoding="utf-8")
+    assert "scroll_down(device)" in flows_src
+    assert "scroll_down(device, package_name=" not in flows_src
+
+    mod = load_bridge_module(res.bridge_dir)
+    # Exact nav_chain for 'Cart' MUST select the Cart tab container, NEVER 'Add to Cart'!
+    from rocky_core.library_loader import load_bridge_module as _unused  # noqa: F401
+    import importlib
+
+    selectors_mod = importlib.import_module(f"{mod.__package__}.selectors")
+    chosen = selectors_mod.make_nav_chain("Cart").resolve(nodes, package="com.shop.app")
+    assert chosen is not None and chosen.bounds == (320, 1144, 480, 1224)
+
+    # Smart tool schemas exposed on bridge
+    from unittest.mock import MagicMock
+
+    mock_dev = MagicMock()
+    mock_dev.package_name = "com.shop.app"
+    bridge_app = mod.create_bridge_app(device=mock_dev, policies_path=tmp_path / "pol.yaml")
+    tools = dict(getattr(bridge_app.mcp, "_tool_manager")._tools)
+    search_params = tools["search_products"].parameters["properties"]
+    assert "query" in search_params
+    add_params = tools["add_to_cart_for_pickup"].parameters["properties"]
+    assert "item_number" in add_params and "quantity" in add_params
+
+    # Smoke kwargs helper supplies query for search tools
+    skw = _smoke_kwargs_for_tool("search_products", tools["search_products"].fn, "outlet")
+    assert skw["query"] == "outlet"
+    assert skw["max_scrolls"] == 0

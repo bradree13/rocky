@@ -18,6 +18,7 @@ from pathlib import Path
 
 from rocky_core.device import AndroidDevice, UiNode, parse_hierarchy
 from rocky_core.driver import is_stable_resource_id
+from rocky_core.selectors import effective_node_label
 from rocky_core.viewport import ViewportMetrics, app_nodes, sort_visual
 
 from ..redactor import LocalPhiRedactor
@@ -169,17 +170,23 @@ class SafeAppExplorer:
         card_drilldowns_queued = 0
 
         for n in sort_visual(pool):
-            raw_lbl = (n.content_desc or n.text or n.hint).strip()
+            own_lbl = (n.content_desc or n.text or n.hint).strip()
+            # Resolve descendant TextView labels for unlabeled Jetpack Compose clickable containers
+            # (e.g. bottom nav tabs, search bars, Add to Cart buttons).
+            raw_lbl = own_lbl if own_lbl else (
+                effective_node_label(n, pool) if (n.clickable or "edittext" in n.class_name.lower()) else ""
+            )
             red_lbl = "[PASSWORD]" if n.password else self.redactor.redact_text(raw_lbl)
             sid = n.short_id if is_stable_resource_id(n.short_id) else ""
 
-            if not n.clickable and red_lbl and 3 <= len(red_lbl) <= 60 and red_lbl not in headings:
+            if not n.clickable and own_lbl and 3 <= len(red_lbl) <= 60 and red_lbl not in headings:
                 headings.append(red_lbl)
 
             if not n.clickable and "edittext" not in n.class_name.lower():
                 continue
 
-            key = (sid, red_lbl[:40])
+            # Avoid collapsing distinct unlabeled icon buttons/tabs into a single ("", "") entry
+            key = (sid, red_lbl[:40]) if (sid or red_lbl) else (f"pos:{n.bounds[0]}:{n.bounds[1]}", "")
             if key in seen_el:
                 continue
             seen_el.add(key)
@@ -338,6 +345,8 @@ class SafeAppExplorer:
 
                 # Re-locate target cleanly on live screen and re-check firewall before tapping!
                 live_pool = app_nodes(live_nodes, self.package_name)
+                target_own_lbl = (target_node.content_desc or target_node.text).strip()
+                target_eff_lbl = target_own_lbl or effective_node_label(target_node, live_pool)
                 live_target = next(
                     (
                         n
@@ -347,8 +356,13 @@ class SafeAppExplorer:
                         and (
                             (target_node.short_id and n.short_id == target_node.short_id)
                             or (
-                                (target_node.content_desc or target_node.text)
-                                and (n.content_desc or n.text) == (target_node.content_desc or target_node.text)
+                                target_own_lbl
+                                and (n.content_desc or n.text).strip() == target_own_lbl
+                            )
+                            or (
+                                not target_own_lbl
+                                and target_eff_lbl
+                                and effective_node_label(n, live_pool) == target_eff_lbl
                             )
                         )
                     ),
@@ -357,7 +371,10 @@ class SafeAppExplorer:
                 if live_target is None:
                     continue
 
-                tap_key = live_target.short_id or (live_target.content_desc or live_target.text).strip()
+                live_eff_lbl = (live_target.content_desc or live_target.text).strip() or effective_node_label(
+                    live_target, live_pool
+                )
+                tap_key = live_target.short_id or live_eff_lbl
                 if not tap_key or tap_key in visited_keys:
                     continue
 
@@ -368,7 +385,7 @@ class SafeAppExplorer:
 
                 visited_keys.add(tap_key)
                 taps_executed += 1
-                red_label = self.redactor.redact_text(live_target.content_desc or live_target.text or live_target.short_id)
+                red_label = self.redactor.redact_text(live_eff_lbl or live_target.short_id)
                 self._emit(f"  [Tap {taps_executed}/{self.max_taps}] {parent.screen_id} -> '{red_label}'")
                 self.device.tap_node(live_target, pause=self.step_pause)
 

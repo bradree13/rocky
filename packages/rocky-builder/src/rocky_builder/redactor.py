@@ -35,6 +35,10 @@ STREET_ADDR_RE = re.compile(
     r"(?:St(?:reet)?|Ave(?:nue)?|Rd|Road|Blvd|Boulevard|Dr(?:ive)?|Ln|Lane|Ct|Court|Way|Cir(?:cle)?|Pl(?:ace)?|Pkwy)\b\.?",
     re.IGNORECASE,
 )
+SALUTATION_NAME_RE = re.compile(
+    r"\b((?i:hi|hello|hey|welcome(?:\s+back)?|good\s+(?:morning|afternoon|evening)),?\s+)([A-Z][a-z]{2,20})\b"
+)
+_SALUTATION_NON_NAMES = frozenset({"there", "everyone", "all", "friend", "guest", "user", "member", "shopper", "back"})
 SAFE_CHROME_TERMS = frozenset(
     {
         "home",
@@ -131,6 +135,10 @@ class LocalPhiRedactor:
         out = STREET_ADDR_RE.sub("100 Example Ave", out)
         out = LONG_DIGITS_RE.sub(
             lambda m: self._map_token(self._id_map, m.group(0), "[ID_{idx}]"),
+            out,
+        )
+        out = SALUTATION_NAME_RE.sub(
+            lambda m: m.group(0) if m.group(2).lower() in _SALUTATION_NON_NAMES else f"{m.group(1)}User",
             out,
         )
 

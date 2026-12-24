@@ -18,6 +18,41 @@ def normalize_text(text: str) -> str:
     return " ".join((text or "").strip().lower().split())
 
 
+def effective_node_label(
+    node: UiNode,
+    pool: Sequence[UiNode],
+    *,
+    max_parts: int = 3,
+    max_len: int = 80,
+) -> str:
+    """Return a node's own label, or for unlabeled Compose containers, its enclosed child TextView labels."""
+    own = (node.content_desc or node.text or node.hint).strip()
+    if own:
+        return own[:max_len]
+    if node.width <= 0 or node.height <= 0:
+        return ""
+    x1, y1, x2, y2 = node.bounds
+    parts: list[str] = []
+    seen: set[str] = set()
+    for child in pool:
+        if child is node or child.password:
+            continue
+        cx, cy = child.center
+        if not (x1 <= cx <= x2 and y1 <= cy <= y2):
+            continue
+        # Only pull labels from smaller enclosed children, not larger wrappers
+        if child.width > node.width + 4 or child.height > node.height + 4:
+            continue
+        lbl = (child.text or child.content_desc or child.hint).strip()
+        if not lbl or lbl in seen:
+            continue
+        seen.add(lbl)
+        parts.append(lbl)
+        if len(parts) >= max_parts:
+            break
+    return " ".join(parts)[:max_len]
+
+
 def find_by_resource_id(
     nodes: Sequence[UiNode],
     candidates: Sequence[str],
@@ -187,10 +222,13 @@ class Locator(BaseModel):
     clickable_only: bool = False
     selected: bool | None = None
     clickable_ancestor: bool = False
+    exact: bool = False
+    exclude_substrings: list[str] = Field(default_factory=list)
 
     def match(self, nodes: Sequence[UiNode], *, package: str | None = None) -> UiNode | None:
         pool = app_nodes(nodes, package) if package else nodes
         rx = re.compile(self.text_regex, re.IGNORECASE) if self.text_regex else None
+        excluded = [normalize_text(ex) for ex in self.exclude_substrings if ex]
         for node in pool:
             if self.clickable_only and not node.clickable:
                 continue
@@ -207,11 +245,25 @@ class Locator(BaseModel):
             if self.resource_id_prefix:
                 if not node.short_id.lower().startswith(self.resource_id_prefix.lower()):
                     continue
+            if excluded:
+                combined_norm = normalize_text(f"{node.text} {node.content_desc} {node.hint}")
+                if any(ex in combined_norm for ex in excluded):
+                    continue
             if self.content_desc:
-                if normalize_text(self.content_desc) not in normalize_text(node.content_desc):
+                want = normalize_text(self.content_desc)
+                got = normalize_text(node.content_desc)
+                if self.exact:
+                    if got != want:
+                        continue
+                elif want not in got:
                     continue
             if self.text:
-                if normalize_text(self.text) not in normalize_text(node.text):
+                want = normalize_text(self.text)
+                got = normalize_text(node.text)
+                if self.exact:
+                    if got != want:
+                        continue
+                elif want not in got:
                     continue
             if rx is not None:
                 if not rx.search(node.label):

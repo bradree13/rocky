@@ -47,6 +47,57 @@ class BuildScaffoldResult:
     refined_by_agent: bool = False
 
 
+MUTATING_NAV_EXCLUDES = (
+    "add to cart",
+    "add to bag",
+    "buy now",
+    "checkout",
+    "place order",
+    "remove",
+    "delete",
+)
+
+
+def _tool_archetype(feat: ApprovedFeature) -> str:
+    """Infer a flat, idiomatic parameter archetype from a Tier 1 feature's name & bucket."""
+    name = _safe_py_ident(feat.tool_name)
+    if feat.bucket == "tier1_stage":
+        if "add_to_cart" in name or ("add" in name and "cart" in name):
+            return "cart_add"
+        return "stage_generic"
+    if name.startswith("search_") or name.endswith("_search") or "_search_" in name:
+        return "search"
+    if "product_detail" in name or name.endswith("_details") or name.endswith("_detail"):
+        return "detail"
+    return "read_generic"
+
+
+def _compact_fixture_summary(xml_text: str, package_name: str, *, max_nodes: int = 90) -> str:
+    """Summarize a redacted UIAutomator XML into a compact visual tree for LLM refinement."""
+    from rocky_core.device import parse_hierarchy
+    from rocky_core.viewport import app_nodes, sort_visual
+
+    nodes = sort_visual(app_nodes(parse_hierarchy(xml_text), package_name))
+    lines: list[str] = []
+    for n in nodes:
+        if not (n.label or n.short_id or n.clickable or "EditText" in n.class_name):
+            continue
+        parts = [f"{n.short_class}"]
+        if n.short_id:
+            parts.append(f"id={n.short_id}")
+        if n.clickable:
+            parts.append("clickable")
+        if n.text:
+            parts.append(f"text={n.text[:60]!r}")
+        if n.content_desc:
+            parts.append(f"desc={n.content_desc[:60]!r}")
+        parts.append(f"bounds={n.bounds}")
+        lines.append(" ".join(parts))
+        if len(lines) >= max_nodes:
+            break
+    return "\n".join(lines)
+
+
 def _safe_py_ident(name: str) -> str:
     s = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")
     if not s or s[0].isdigit():
@@ -105,18 +156,40 @@ FORBIDDEN_FEATURES: frozenset[str] = frozenset({sorted([f.feature_id for f in pl
 
 
 def make_nav_chain(step_label: str, anchor_ids: Sequence[str] = ()) -> SelectorChain:
-    """Build a resilient SelectorChain preferring observed resource-ids then semantic labels."""
+    """Build a resilient SelectorChain preferring resource-ids, then exact labels, avoiding mutating CTAs."""
     cands: list[Locator] = []
     low_step = step_label.strip().lower()
+    mutating_excludes = [
+        ex
+        for ex in ("add to cart", "add to bag", "buy now", "checkout", "place order", "remove", "delete")
+        if ex not in low_step
+    ]
     for aid in anchor_ids:
         if aid and (low_step in aid.lower() or any(tok in aid.lower() for tok in low_step.split() if len(tok) >= 3)):
             cands.append(Locator(resource_id=aid, clickable_only=True))
             cands.append(Locator(resource_id=aid, clickable_only=False))
     if step_label:
-        cands.append(Locator(content_desc=step_label, clickable_only=True))
-        cands.append(Locator(text=step_label, clickable_only=True))
-        cands.append(Locator(content_desc=step_label, clickable_only=False))
-        cands.append(Locator(text=step_label, clickable_only=False))
+        # 1. Exact matches first (climbing to clickable ancestor for Compose TextViews inside clickable Views)
+        cands.append(Locator(content_desc=step_label, clickable_only=True, exact=True))
+        cands.append(Locator(text=step_label, clickable_only=True, exact=True))
+        cands.append(Locator(content_desc=step_label, clickable_only=False, clickable_ancestor=True, exact=True))
+        cands.append(Locator(text=step_label, clickable_only=False, clickable_ancestor=True, exact=True))
+        # 2. Safe substring fallback that explicitly excludes mutating CTAs (e.g., never match 'Add to Cart' for 'Cart')
+        cands.append(
+            Locator(
+                content_desc=step_label,
+                clickable_only=True,
+                exclude_substrings=mutating_excludes,
+            )
+        )
+        cands.append(
+            Locator(
+                text=step_label,
+                clickable_only=False,
+                clickable_ancestor=True,
+                exclude_substrings=mutating_excludes,
+            )
+        )
     return SelectorChain(name=f"nav_{{step_label[:24]}}", candidates=cands)
 
 
@@ -158,13 +231,166 @@ def detect_screen(nodes: Sequence[UiNode], package_name: str | None = None) -> s
 
 
 def _build_tier1_flows_py(plan: FeaturePlan) -> str:
-    """Generate clean, grounded `flows/tier1_safe.py` with reusable navigation & structured extraction."""
+    """Generate clean, grounded `flows/tier1_safe.py` with reusable navigation, search, & structured extraction."""
     fn_blocks: list[str] = []
     for feat in plan.tier1_features:
         fn_name = _safe_py_ident(feat.tool_name)
         doc = (feat.description or feat.title).replace('"""', "'")
-        is_stage = feat.bucket == "tier1_stage"
-        if is_stage:
+        archetype = _tool_archetype(feat)
+        if archetype == "search":
+            fn_blocks.append(
+                f'''
+def {fn_name}(
+    device: AndroidDevice,
+    *,
+    query: str = "",
+    limit: int = 15,
+    max_scrolls: int = 2,
+) -> dict[str, Any]:
+    """{doc}"""
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return {{
+            "ok": False,
+            "feature": {fn_name!r},
+            "bucket": "tier1_read",
+            "error": "A non-empty search query is required.",
+            "items": [],
+        }}
+    meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
+    nodes = navigate_to_feature(
+        device,
+        nav_path=meta.get("nav_path", []),
+        anchor_ids=meta.get("anchor_ids", []),
+    )
+    search_bar = _find_top_search_bar(nodes)
+    if search_bar is None:
+        return {{
+            "ok": False,
+            "feature": {fn_name!r},
+            "bucket": "tier1_read",
+            "query": clean_query,
+            "error": "Could not locate a top search input on the current screen.",
+            "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+            "items": [],
+        }}
+    device.tap_node(search_bar, pause=1.0)
+    nodes = device.dump_nodes()
+    active_input = _find_top_search_bar(nodes) or search_bar
+    device.set_field_text(active_input, clean_query, clear_first=True)
+    device.press_enter(pause=1.8)
+    nodes = device.dump_nodes()
+    items = collect_scrolled_records(device, initial_nodes=nodes, limit=limit, max_scrolls=max_scrolls)
+    return {{
+        "ok": True,
+        "feature": {fn_name!r},
+        "bucket": "tier1_read",
+        "query": clean_query,
+        "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+        "count": len(items),
+        "items": items,
+    }}
+'''
+            )
+        elif archetype == "detail":
+            fn_blocks.append(
+                f'''
+def {fn_name}(
+    device: AndroidDevice,
+    *,
+    query: str = "",
+    index: int = 0,
+    limit: int = 25,
+    max_scrolls: int = 2,
+) -> dict[str, Any]:
+    """{doc}"""
+    if index < 0:
+        raise ValueError("index must be >= 0.")
+    meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
+    nodes = navigate_to_feature(
+        device,
+        nav_path=meta.get("nav_path", []),
+        anchor_ids=meta.get("anchor_ids", []),
+    )
+    clean_query = (query or "").strip()
+    if clean_query:
+        search_bar = _find_top_search_bar(nodes)
+        if search_bar is not None:
+            device.tap_node(search_bar, pause=1.0)
+            nodes = device.dump_nodes()
+            active_input = _find_top_search_bar(nodes) or search_bar
+            device.set_field_text(active_input, clean_query, clear_first=True)
+            device.press_enter(pause=1.8)
+            nodes = device.dump_nodes()
+    items = collect_scrolled_records(device, initial_nodes=nodes, limit=limit, max_scrolls=max_scrolls)
+    return {{
+        "ok": True,
+        "feature": {fn_name!r},
+        "bucket": "tier1_read",
+        "query": clean_query,
+        "index": index,
+        "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+        "count": len(items),
+        "items": items,
+    }}
+'''
+            )
+        elif archetype == "cart_add":
+            fn_blocks.append(
+                f'''
+def {fn_name}(
+    device: AndroidDevice,
+    *,
+    item_number: str = "",
+    query: str = "",
+    quantity: int = 1,
+    index: int = 0,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """{doc}"""
+    if quantity < 1:
+        raise ValueError("quantity must be >= 1.")
+    if index < 0:
+        raise ValueError("index must be >= 0.")
+    meta = FEATURE_SELECTORS.get({fn_name!r}, {{}})
+    nodes = navigate_to_feature(
+        device,
+        nav_path=meta.get("nav_path", []),
+        anchor_ids=meta.get("anchor_ids", []),
+    )
+    search_term = (item_number or query).strip().lstrip("#")
+    if search_term:
+        search_bar = _find_top_search_bar(nodes)
+        if search_bar is not None:
+            device.tap_node(search_bar, pause=1.0)
+            nodes = device.dump_nodes()
+            active_input = _find_top_search_bar(nodes) or search_bar
+            device.set_field_text(active_input, search_term, clear_first=True)
+            device.press_enter(pause=1.8)
+            nodes = device.dump_nodes()
+    boundary = meta.get("boundary_label") or "Add to Cart"
+    staged = False
+    if boundary:
+        chain = make_nav_chain(boundary, meta.get("anchor_ids", []))
+        btn = chain.resolve(nodes, package=PACKAGE_NAME)
+        if btn is not None:
+            device.tap_node(btn, pause=1.2)
+            nodes = device.dump_nodes()
+            staged = True
+    return {{
+        "ok": True,
+        "feature": {fn_name!r},
+        "bucket": "tier1_stage",
+        "staged": staged,
+        "item_number": item_number,
+        "query": query,
+        "quantity": quantity,
+        "detected_screen": detect_screen(nodes, PACKAGE_NAME),
+        "items": extract_visible_records(nodes, limit=limit),
+    }}
+'''
+            )
+        elif archetype == "stage_generic":
             fn_blocks.append(
                 f'''
 def {fn_name}(
@@ -244,7 +470,8 @@ from typing import Any
 
 from rocky_core.device import AndroidDevice, UiNode
 from rocky_core.navigation import scroll_down
-from rocky_core.viewport import app_nodes, sort_visual
+from rocky_core.selectors import find_clickable_ancestor
+from rocky_core.viewport import ViewportMetrics, app_nodes, sort_visual
 
 from ..selectors import (
     FEATURE_SELECTORS,
@@ -254,6 +481,34 @@ from ..selectors import (
 )
 
 logger = logging.getLogger("rocky.bridge.{_safe_py_ident(plan.mcp_name)}")
+
+
+def _find_top_search_bar(nodes: Sequence[UiNode]) -> UiNode | None:
+    """Locate a top-of-screen search EditText or search placeholder without hardcoded pixel coordinates."""
+    pool = app_nodes(nodes, PACKAGE_NAME)
+    if not pool:
+        return None
+    vp = ViewportMetrics.from_nodes(pool, package_name=PACKAGE_NAME)
+    top_band = int(vp.screen_height * 0.24)
+    min_width = int(vp.screen_width * 0.40)
+    edits = [
+        n
+        for n in pool
+        if ("EditText" in n.class_name or n.short_class == "EditText")
+        and n.bounds[1] <= top_band
+        and n.width >= min_width
+        and not n.password
+    ]
+    if edits:
+        edits.sort(key=lambda n: (n.bounds[1], n.bounds[0]))
+        return edits[0]
+    for n in pool:
+        if n.bounds[1] > top_band:
+            continue
+        low = (n.text or n.content_desc or n.hint).strip().lower()
+        if low and any(k in low for k in ("search", "what can we help you find", "find")):
+            return find_clickable_ancestor(pool, n, max_height=top_band, package=PACKAGE_NAME)
+    return None
 
 
 def extract_visible_records(nodes: Sequence[UiNode], *, limit: int = 25) -> list[dict[str, Any]]:
@@ -298,7 +553,7 @@ def collect_scrolled_records(
         if len(collected) >= limit:
             break
         try:
-            scroll_down(device, package_name=PACKAGE_NAME)
+            scroll_down(device)
             more_nodes = device.dump_nodes()
         except Exception:
             break
@@ -377,8 +632,7 @@ def prepare_{fn_name}(
     if text_to_enter:
         for n in app_nodes(nodes, PACKAGE_NAME):
             if "EditText" in (n.class_name or "") and not n.password and n.enabled:
-                device.tap_node(n, pause=0.4)
-                device.type_text(text_to_enter)
+                device.set_field_text(n, text_to_enter, clear_first=True)
                 nodes = device.dump_nodes()
                 filled_field = True
                 break
@@ -462,60 +716,107 @@ def _build_bridge_py(plan: FeaturePlan, *, include_tier2: bool = True) -> str:
         fn_name = _safe_py_ident(feat.tool_name)
         doc = (feat.description or feat.title).replace('"""', "'")
         needs_confirm = feat.permission_mode in ("require_approval_during", "require_intervention")
-        is_stage = feat.bucket == "tier1_stage"
+        archetype = _tool_archetype(feat)
+        dec = (
+            f"@app.write_tool(name=app._prefixed({fn_name!r}), require_confirm=True)"
+            if needs_confirm
+            else f"@app.read_tool(name=app._prefixed({fn_name!r}))"
+        )
+        confirm_arg = ", confirm: bool = False" if needs_confirm else ""
+        confirm_del = "\n        del confirm" if needs_confirm else ""
 
-        if is_stage:
-            if needs_confirm:
-                registrations.append(
-                    f'''
-    @app.write_tool(name=app._prefixed({fn_name!r}), require_confirm=True)
-    def tool_{fn_name}(query: str = "", value: str = "", limit: int = 20, confirm: bool = False) -> Any:
-        """{doc}"""
-        del confirm
+        if archetype == "search":
+            registrations.append(
+                f'''
+    {dec}
+    def tool_{fn_name}(query: str = "", limit: int = 15, max_scrolls: int = 2{confirm_arg}) -> Any:
+        """{doc}"""{confirm_del}
+        denied = _enforce_policy({fn_name!r})
+        if denied is not None:
+            return denied
+        if not (query or "").strip():
+            return error_tool_result(
+                error_code="INVALID_ARGUMENT",
+                message="query must be a non-empty search string.",
+                recovery_hint="Pass a search term via query='...'.",
+            )
+        res = {fn_name}(dev, query=query, limit=limit, max_scrolls=max_scrolls)
+        if not res.get("ok"):
+            return error_tool_result(
+                error_code="SEARCH_FAILED",
+                message=str(res.get("error") or "Search failed."),
+                recovery_hint="Verify the app is open and retry with a valid query.",
+                detected_screen=res.get("detected_screen"),
+            )
+        return res
+'''
+            )
+        elif archetype == "detail":
+            registrations.append(
+                f'''
+    {dec}
+    def tool_{fn_name}(query: str = "", index: int = 0, limit: int = 25, max_scrolls: int = 2{confirm_arg}) -> Any:
+        """{doc}"""{confirm_del}
+        denied = _enforce_policy({fn_name!r})
+        if denied is not None:
+            return denied
+        if index < 0:
+            return error_tool_result(
+                error_code="INVALID_ARGUMENT",
+                message="index must be >= 0.",
+                recovery_hint="Use index=0 for the first matching item.",
+            )
+        return {fn_name}(dev, query=query, index=index, limit=limit, max_scrolls=max_scrolls)
+'''
+            )
+        elif archetype == "cart_add":
+            registrations.append(
+                f'''
+    {dec}
+    def tool_{fn_name}(item_number: str = "", query: str = "", quantity: int = 1, index: int = 0{confirm_arg}) -> Any:
+        """{doc}"""{confirm_del}
+        denied = _enforce_policy({fn_name!r})
+        if denied is not None:
+            return denied
+        if quantity < 1:
+            return error_tool_result(
+                error_code="INVALID_ARGUMENT",
+                message="quantity must be >= 1.",
+                recovery_hint="Pass a positive integer quantity.",
+            )
+        if index < 0:
+            return error_tool_result(
+                error_code="INVALID_ARGUMENT",
+                message="index must be >= 0.",
+                recovery_hint="Use index=0 for the top match.",
+            )
+        return {fn_name}(dev, item_number=item_number, query=query, quantity=quantity, index=index)
+'''
+            )
+        elif archetype == "stage_generic":
+            registrations.append(
+                f'''
+    {dec}
+    def tool_{fn_name}(query: str = "", value: str = "", limit: int = 20{confirm_arg}) -> Any:
+        """{doc}"""{confirm_del}
         denied = _enforce_policy({fn_name!r})
         if denied is not None:
             return denied
         return {fn_name}(dev, query=query, value=value, limit=limit)
 '''
-                )
-            else:
-                registrations.append(
-                    f'''
-    @app.read_tool(name=app._prefixed({fn_name!r}))
-    def tool_{fn_name}(query: str = "", value: str = "", limit: int = 20) -> Any:
-        """{doc}"""
-        denied = _enforce_policy({fn_name!r})
-        if denied is not None:
-            return denied
-        return {fn_name}(dev, query=query, value=value, limit=limit)
-'''
-                )
+            )
         else:
-            if needs_confirm:
-                registrations.append(
-                    f'''
-    @app.write_tool(name=app._prefixed({fn_name!r}), require_confirm=True)
-    def tool_{fn_name}(limit: int = 25, max_scrolls: int = 2, confirm: bool = False) -> Any:
-        """{doc}"""
-        del confirm
+            registrations.append(
+                f'''
+    {dec}
+    def tool_{fn_name}(limit: int = 25, max_scrolls: int = 2{confirm_arg}) -> Any:
+        """{doc}"""{confirm_del}
         denied = _enforce_policy({fn_name!r})
         if denied is not None:
             return denied
         return {fn_name}(dev, limit=limit, max_scrolls=max_scrolls)
 '''
-                )
-            else:
-                registrations.append(
-                    f'''
-    @app.read_tool(name=app._prefixed({fn_name!r}))
-    def tool_{fn_name}(limit: int = 25, max_scrolls: int = 2) -> Any:
-        """{doc}"""
-        denied = _enforce_policy({fn_name!r})
-        if denied is not None:
-            return denied
-        return {fn_name}(dev, limit=limit, max_scrolls=max_scrolls)
-'''
-                )
+            )
 
     has_tier2 = bool(include_tier2 and plan.tier2_features)
     tier2_registrations: list[str] = []
@@ -691,35 +992,51 @@ def _maybe_refine_flows_with_agy(
     model: str | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> bool:
-    """Optionally ask Antigravity (`--effort low`) to enrich screen parsers in `flows/tier1_safe.py`."""
+    """Optionally ask Antigravity (`--effort low`) to enrich selectors, parsers, and tool flows using compact XML trees."""
     if find_agy_binary() is None:
         return False
     flows_py = bridge_dir / "flows" / "tier1_safe.py"
+    selectors_py = bridge_dir / "selectors.py"
+    bridge_py = bridge_dir / "bridge.py"
     spec_md = bridge_dir / "spec.md"
     if not flows_py.is_file() or not spec_md.is_file():
         return False
 
-    # Provide up to 3 compact redacted fixture snippets so refinement is grounded in real XML!
-    fixtures = sorted((bridge_dir / "tests" / "fixtures").glob("*.xml"))[:3]
+    # Provide compact visual tree summaries (far denser & more useful than raw truncated XML!)
+    fixtures = sorted((bridge_dir / "tests" / "fixtures").glob("*.xml"))[:5]
     fixture_excerpts = "\n\n".join(
-        f"### {fx.name}\n```xml\n{fx.read_text(encoding='utf-8')[:2200]}\n```"
+        f"### {fx.name}\n```text\n{_compact_fixture_summary(fx.read_text(encoding='utf-8'), plan.package_name)}\n```"
         for fx in fixtures
     )
 
     prompt = f"""You are Rocky Bridge's Phase 3 MCP Code Refiner.
-Review `spec.md` and the scaffolded `flows/tier1_safe.py` below. Improve ONLY the data extraction / parsing quality inside `flows/tier1_safe.py` while keeping EVERY function signature, return structure (`dict[str, Any]` with `"ok": True`), and safety rule 100% intact.
+Review `spec.md`, the compact UI trees from redacted fixtures, and the scaffolded bridge files below.
+Improve screen detection (`selectors.py`), structured parsing & multi-step workflows (`flows/tier1_safe.py`), and flat tool parameters (`bridge.py`) so every tool fulfills the user's goals cleanly.
 
-HARD RULES (validated immediately by AST):
-- Keep ALL existing function names and keyword parameter signatures identical.
-- ZERO hardcoded pixel coordinates (`tap_xy`, `click`, raw `swipe`).
+HARD RULES (validated immediately by AST + flat-schema check):
+- Keep ALL tool names registered in `bridge.py` identical and NEVER expose forbidden features.
+- Keep MCP tool input schemas flat (primitives with sensible defaults; no nested dicts/unions).
+- ZERO hardcoded pixel coordinates (`tap_xy`, `click`, raw `swipe`). Use `ViewportMetrics` ratios and bounding-box containment.
 - ZERO `print(...)` statements (stdout is reserved for MCP stdio!).
 - ZERO references to `com.android.systemui` or `com.android.launcher3`.
-- Keep total file concise (< 400 LOC).
-- Output ONLY the complete updated Python code for `flows/tier1_safe.py` inside a single ```python ... ``` block. Do NOT run shell commands.
+- Output updated file(s) using exact markers:
+  ```python path=selectors.py
+  <full file contents>
+  ```
+  ```python path=flows/tier1_safe.py
+  <full file contents>
+  ```
+  (Include `bridge.py` only if tool parameters changed.)
+  Do NOT run shell commands.
 
 SPEC (`spec.md`):
 ```markdown
-{spec_md.read_text(encoding='utf-8')[:4000]}
+{spec_md.read_text(encoding='utf-8')[:4500]}
+```
+
+CURRENT `selectors.py`:
+```python
+{selectors_py.read_text(encoding='utf-8') if selectors_py.is_file() else ''}
 ```
 
 CURRENT `flows/tier1_safe.py`:
@@ -727,24 +1044,46 @@ CURRENT `flows/tier1_safe.py`:
 {flows_py.read_text(encoding='utf-8')}
 ```
 
-REDACTED FIXTURE SAMPLES:
+COMPACT REDACTED FIXTURE TREES:
 {fixture_excerpts}
 """
     if on_progress:
-        on_progress("Refining Tier 1 parsers with Antigravity (`agy --effort low`)...")
+        on_progress("Refining selectors & Tier 1 parsers with Antigravity (`agy --effort low`)...")
     res = run_agy_prompt(prompt, model=model, effort="low", timeout_s=120.0, on_progress=on_progress)
     if not res.ok or not res.text:
         return False
-    m = re.search(r"```python\s*\n([\s\S]*?)```", res.text, re.IGNORECASE)
-    if not m:
-        return False
-    candidate_code = m.group(1).strip() + "\n"
-    # Quick syntax guard before accepting refinement (full AST validator runs next!)
-    try:
-        compile(candidate_code, str(flows_py), "exec")
-    except SyntaxError:
-        return False
-    flows_py.write_text(candidate_code, encoding="utf-8")
+
+    allowed_targets = {
+        "selectors.py": selectors_py,
+        "flows/tier1_safe.py": flows_py,
+        "bridge.py": bridge_py,
+    }
+    patches: list[tuple[Path, str]] = []
+    for m in re.finditer(r"```python\s+path=([^\s`]+)\s*\n([\s\S]*?)```", res.text, re.IGNORECASE):
+        rel = m.group(1).strip().lstrip("./")
+        if rel not in allowed_targets:
+            continue
+        code = m.group(2).strip() + "\n"
+        try:
+            compile(code, str(allowed_targets[rel]), "exec")
+        except SyntaxError:
+            return False
+        patches.append((allowed_targets[rel], code))
+
+    # Backwards-compatible fallback: single unlabeled ```python ... ``` block updates flows/tier1_safe.py
+    if not patches:
+        m = re.search(r"```python\s*\n([\s\S]*?)```", res.text, re.IGNORECASE)
+        if not m:
+            return False
+        code = m.group(1).strip() + "\n"
+        try:
+            compile(code, str(flows_py), "exec")
+        except SyntaxError:
+            return False
+        patches.append((flows_py, code))
+
+    for dst, code in patches:
+        dst.write_text(code, encoding="utf-8")
     return True
 
 
